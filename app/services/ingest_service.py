@@ -37,6 +37,16 @@ day (a phone whose clock was changed by a day between two attempts). That
 would be stored twice; it's documented, and rare enough to accept.
 
 
+A TIME LIMIT ON THE TRANSACTION (Phase 3)
+-----------------------------------------
+Steps 3-6 run under `SET LOCAL transaction_timeout = '20s'`: if they ever
+took longer (a lock, a stuck disk), PostgreSQL ends the connection and the
+SDK retries. It never happens in normal use (milliseconds). It's there for
+the worker's watermark (app/services/derive_service.py): the worker reads
+only events received more than 2 minutes ago, which is safe only if no
+transaction can still be writing events received before that.
+
+
 A MISSING PARTITION LOSES NOTHING
 ---------------------------------
 The worker creates partitions 7 days ahead. If it hasn't run (a fresh
@@ -53,7 +63,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -151,6 +161,11 @@ class IngestService:
         received_at: datetime,
     ) -> set[uuid.UUID]:
         """Steps 3-6 in one transaction. Returns the ids really inserted. Commits."""
+        # The time limit (above). An int from the settings, not user input:
+        # SET can't take a bind parameter, so it's formatted into the SQL.
+        timeout = int(settings.ingest_transaction_timeout_seconds)
+        await self.db.execute(text(f"SET LOCAL transaction_timeout = '{timeout}s'"))
+
         context_id = await self._context_id(project_id, context)
 
         # 4. Already stored?

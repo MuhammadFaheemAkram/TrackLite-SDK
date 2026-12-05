@@ -6,7 +6,14 @@ The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjec
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 2 (this version): ingestion.**
+**Phase 3 (this version): identity and sessions.**
+- the **identity graph**: an install's anonymous events and the same person's logged-in events, on every device, become ONE person (`people`, `identities`); two different users are never merged, even on a shared tablet;
+- **sessions**: grouped by the SDK's `sessionId`, or cut at 30-minute gaps ("gaps and islands" with window functions) for events without one; a late event can extend or join sessions;
+- built by a worker job **incrementally from a watermark**: safe to crash, safe to run twice, and it can't skip a batch that commits late (an ingest transaction is limited to 20 s by PostgreSQL itself);
+- the dashboard API: people, a person's **timeline** across installs, their sessions;
+- measured: the new event indexes cost ingestion 2–8 %; the job handles ~20,000 events/s on a hard mix, after finding and fixing a prepared-statement plan trap (650 ms → 4 ms per statement).
+
+**Phase 2: ingestion.**
 - `POST /v1/batch`: up to 100 events per request, gzip, a 512 KB limit (zip bombs included), and **one result per event**: `ACCEPTED`, `DUPLICATE` or `REJECTED` with a code;
 - **clock-skew correction** with the batch's `sentAt` (a phone 2 hours slow still gets its events at the right time), then the 31-days-old / 1-day-ahead rules;
 - the `events` table **partitioned by day**, partitions kept ready by the API, the worker and the ingest service itself;
@@ -110,13 +117,13 @@ python3 -c "import secrets; print('tl_live_' + secrets.token_urlsafe(24))"
 .venv/bin/uvicorn app.main:app --port 8012
 ```
 
-The worker (a second terminal): partition maintenance and the ingest counters.
+The worker (a second terminal): partition maintenance, the ingest counters, and (Phase 3) people and sessions.
 
 ```bash
 .venv/bin/arq app.jobs.worker.WorkerSettings
 ```
 
-The API works without it (it prepares partitions at startup and creates a missing one itself); only the per-minute counters wait for it.
+The API works without it (it prepares partitions at startup and creates a missing one itself); the per-minute counters, people and sessions wait for it. People and sessions lag 2–3 minutes behind the events by design (`processedUntil` in the answers).
 
 Open http://127.0.0.1:8012/docs. Swagger's **Authorize** dialog has two boxes:
 - **OAuth2PasswordBearer**: log in as `demo@tracklite.app` (OWNER of "TrackLite Sample") or `viewer@tracklite.app` (VIEWER), password `DEMO_USER_PASSWORD`;
@@ -138,7 +145,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-188 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+262 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
 
 **Measure ingestion** (the API running; see the script's docstring for the rate limit):
 
@@ -146,9 +153,15 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/python -m scripts.measure_ingest
 ```
 
+**Measure the people-and-sessions job** (uses the TEST database, which it drops and re-creates; not while the tests run):
+
+```bash
+.venv/bin/python -m scripts.measure_derive
+```
+
 ---
 
-## API (Phases 1–2)
+## API (Phases 1–3)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -172,7 +185,12 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `PATCH /projects/{id}/members/{userId}` | OWNER | change a role (**422 LAST_OWNER**) |
 | `DELETE /projects/{id}/members/{userId}` | OWNER, or yourself | remove someone / leave (**422 LAST_OWNER**) |
 
-A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action.
+| `GET /projects/{id}/people` | member | Phase 3: people, most recently seen first (keyset pages); `?userId=` / `?anonymousId=` find one; `processedUntil` |
+| `GET /projects/{id}/people/{personId}` | member | user id, installs, `mergedIds` (a merged-away id answers with the person it went into) |
+| `GET /projects/{id}/people/{personId}/events` | member | the person's timeline from every install, newest first, with each event's context |
+| `GET /projects/{id}/people/{personId}/sessions` | member | their sessions, newest first: `source` SDK / INFERRED, `durationSeconds`, `eventCount` |
+
+A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action. Pages: pass `nextCursor` back as `?cursor=`; a cursor that isn't ours is a **422**.
 
 **SDK** (`/v1`, write key):
 
@@ -202,16 +220,18 @@ app/
     routes/
       auth.py  me.py         dashboard accounts
       projects.py            projects, write keys, members
+      people.py              NEW: people, their timelines and sessions
       sdk.py                 GET /v1/config, POST /v1/batch
       health.py              /health, /ready
   core/
     config.py                settings from .env
     database.py              the async engine and sessions
     write_keys.py            make, hash and check write keys; the per-process cache
-    request_body.py          NEW: the size limit and gzip for POST /v1/batch (a custom route class)
-    token_bucket.py          NEW: the per-key token bucket (a Lua script in Redis), fail open
-    redis_client.py          NEW: one Redis client per process, short timeouts
+    request_body.py          the size limit and gzip for POST /v1/batch (a custom route class)
+    token_bucket.py          the per-key token bucket (a Lua script in Redis), fail open
+    redis_client.py          one Redis client per process, short timeouts
     http_cache.py            ETag from content, If-None-Match, 304
+    cursors.py               NEW: opaque keyset-pagination cursors
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
     rate_limit.py            login / register limits (a table, fixed windows)
     exceptions.py            the error types and the one error shape
@@ -219,11 +239,14 @@ app/
     clock.py db_errors.py    the injectable clock; which constraint failed
   domain/
     sdk_config.py            the default SDK settings (pure, no database)
-    events.py                NEW: the rules for one event + clock-skew correction (pure)
-  jobs/                      NEW: the arq worker and its two cron jobs
+    events.py                the rules for one event + clock-skew correction (pure)
+    identity.py              NEW: the identity rules: who is the same person (pure)
+    sessions.py              NEW: the 30-minute gap rule, the tests' reference (pure)
+  jobs/                      the arq worker and its three cron jobs
   models/                    users, refresh_tokens, rate_limit_counters,
                              projects, project_members, write_keys,
-                             events (partitioned by day), event_contexts, ingest_stats
+                             events (partitioned by day), event_contexts, ingest_stats,
+                             people, identities, sessions, worker_watermarks (Phase 3)
   schemas/                   request / response shapes (camelCase JSON)
   services/
     project_access.py        THE access check: 404 strangers, 403 low role, lock option
@@ -231,14 +254,17 @@ app/
     write_key_service.py     keys: the limit under a lock, revoke, rotation
     member_service.py        members: the last-owner rule under a lock
     auth_service.py me_service.py
-    ingest_service.py        NEW: a batch from JSON to rows: dedupe, contexts, the missing-partition retry
-    partitions.py            NEW: daily partitions, CREATE + ATTACH under an advisory lock
-    ingest_stats.py          NEW: per-minute counters, Redis -> PostgreSQL
-alembic/versions/            two migrations
+    ingest_service.py        a batch from JSON to rows: dedupe, contexts, the missing-partition retry
+    partitions.py            daily partitions, CREATE + ATTACH under an advisory lock
+    ingest_stats.py          per-minute counters, Redis -> PostgreSQL
+    derive_service.py        NEW: the worker job: events -> people, installs, sessions (watermark, chunks)
+    people_service.py        NEW: reading people, timelines and sessions
+alembic/versions/            three migrations
 scripts/seed_demo_data.py    the demo accounts, project, key (and partitions)
-scripts/measure_ingest.py    NEW: events per second for 1, 20 and 100 events per request
-tests/                       188 tests (conftest.py explains the fixtures)
-tests/fixtures/contract/     NEW: the exact batches the Android and iOS SDKs will send
+scripts/measure_ingest.py    events per second for 1, 20 and 100 events per request
+scripts/measure_derive.py    NEW: the people-and-sessions job on a hard mix (test database)
+tests/                       262 tests (conftest.py explains the fixtures)
+tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send
 ```
 
 ---
@@ -312,6 +338,45 @@ Batching is the whole game: 100 events per request store 10× more per second th
 
 ---
 
+## One Run of the Worker: People and Sessions
+
+Every minute at :40 (`derive_people_and_sessions`), chunk by chunk until caught up:
+
+```text
+1. BEGIN; pg_try_advisory_xact_lock(7302)      another worker has it? skip this run
+2. SET LOCAL plan_cache_mode = force_custom_plan
+3. SELECT … FROM events                        up to 5,000 events received after the watermark,
+   WHERE received_at > watermark                within 10 minutes, never newer than now - 2 min
+     AND received_at <= window end              (a full chunk leaves its last received_at for next time)
+4. people, per project                         load only the ids this chunk mentions;
+                                                IdentityGraph decides; one INSERT of new people,
+                                                one UPDATE for logins, the merges, one upsert of installs
+5. sessions                                    SDK: upsert (earliest, latest, count + n)
+                                                inferred: DELETE the install's sessions near the new
+                                                events, re-compute that range with lag() + sum()
+6. watermark = the last received_at read; COMMIT
+```
+
+A crash anywhere before 6 rolls back everything, including the watermark: the next run reads the same events again.
+
+Measured (`scripts/measure_derive.py`): ~21,000 events/s on 100,000 events from 10,000 installs (logins, merges, half without session ids); ~117,000 events/s on the Benchmark project's 50 installs. Before the plan fix in step 2 it was 8,500: see "Design Decisions (Phase 3)".
+
+---
+
+## Design Decisions (Phase 3)
+
+- **The user id wins.** An event's person is the person of its `userId` if it has one, otherwise the person its install belongs to. One rule, used by the timeline and by every later query.
+- **Never merge two users.** An install that already belongs to Sara stays Sara's when Omar logs in on it; Omar's events (with his user id) are his. Merging would fuse two real people forever. Only anonymous people are merged into a user's person, and a pointer (`merged_into_id`) keeps old links working.
+- **Resolve at query time, not on the events.** Events never change after ingestion; a merge only moves rows in `identities`. Copying person ids onto events is the scale-up option (documented in the summary's future improvements).
+- **A worker, not the ingest request.** Ingestion stays fast and never fails because of derived data; the price is 2–3 minutes of freshness, stated in every answer (`processedUntil`). The timeline reads raw events, so it's current for installs a person already has.
+- **A watermark you can trust.** It moves in the same transaction as the rows. It stays 2 minutes behind arrival time. And PostgreSQL ends any ingest transaction after 20 s (`transaction_timeout`), so nothing can still commit behind it. The settings refuse a lag shorter than two such transactions + 30 s.
+- **Sessions per install, not per person.** Sara on two devices at once has two sessions (as in Amplitude). Server-side events without an install are in no session.
+- **Upsert SDK sessions, re-compute inferred ones.** A count can be incremented; an island can't (a late event can join two sessions). The SQL is tested against plain Python (`sessionize`) on random streams in random arrival orders.
+- **Plan batch statements with real values.** asyncpg's prepared statements let PostgreSQL switch to a generic plan after 5 runs. For the session DELETE that plan was built while the table was small, and its cost grew with the table (2 ms → 650 ms). `force_custom_plan` in the worker's transactions only; the ingest path keeps the default.
+- **Two more indexes on `events`, measured.** By install and by user, for the timeline and the session re-computation. They cost ingestion about 2–8 %.
+
+---
+
 ## Design Decisions (Phase 2)
 
 - **One result per event, not one status per request.** A Pydantic model per event would fail all 100 for one bad one. The envelope is Pydantic (wrong = an SDK bug = 422); each event is checked by plain Python and gets `ACCEPTED`, `DUPLICATE` or `REJECTED` + a code. `REJECTED` is final, so the SDK drops it instead of retrying it forever.
@@ -361,3 +426,11 @@ Batching is the whole game: 100 events per request store 10× more per second th
 8. `EXPLAIN SELECT count(*) FROM events WHERE event_date = CURRENT_DATE` and the same without the `WHERE`. How many partitions does each plan read?
 9. Stop Redis (`brew services stop redis`) and send a batch. What happens to the rate limit and to the counters? What does the log say?
 10. In `ingest_service.py`, change `(-1, 0, 1)` to `(0,)` and run `tests/test_batch.py`. Which test fails, and what would it mean for a real app?
+
+**Phase 3:**
+
+11. Send a batch with the demo key as an anonymous install, wait for the worker, and find the person with `?anonymousId=`. Send one more event from the same install with a `userId`. After the next run, what changed on the person, and what didn't (its id)?
+12. On paper: install A has events at 10:00, 10:20, 11:10 and 11:15. How many inferred sessions? Then an event at 10:45 arrives late. Which rows does the job delete, and what does it insert?
+13. Set `DERIVE_LAG_SECONDS=30` in `.env` and start the API. Why does it refuse, and what could go wrong if it didn't?
+14. Remove the `SET LOCAL plan_cache_mode` line from `derive_service.py` and run `python -m scripts.measure_derive`. Compare the events per second. Then put it back.
+15. In `test_derive.py`, the random-stream test runs 12 seeds. Change the DELETE's `- CAST(:gap AS interval)` to nothing, run it, and read one failure: which session went wrong, and why?

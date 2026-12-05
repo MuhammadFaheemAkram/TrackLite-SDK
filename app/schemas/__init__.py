@@ -4,6 +4,16 @@ from app.schemas.batch import BatchContext, BatchRequest, BatchResponse, EventRe
 from app.schemas.auth import MeResponse, MeUpdate, RefreshRequest, TokenResponse, UserRegister
 from app.schemas.errors import ErrorResponse, FieldError
 from app.schemas.health import HealthResponse, ReadyResponse
+from app.schemas.people import (
+    InstallResponse,
+    PeoplePage,
+    PersonResponse,
+    PersonSummary,
+    SessionPage,
+    SessionResponse,
+    TimelineEvent,
+    TimelinePage,
+)
 from app.schemas.projects import (
     MemberAdd,
     MemberResponse,
@@ -27,11 +37,15 @@ __all__ = [
     "ErrorResponse",
     "FieldError",
     "HealthResponse",
+    "InstallResponse",
     "MeResponse",
     "MeUpdate",
     "MemberAdd",
     "MemberResponse",
     "MemberUpdate",
+    "PeoplePage",
+    "PersonResponse",
+    "PersonSummary",
     "ProjectCreate",
     "ProjectCreated",
     "ProjectResponse",
@@ -39,6 +53,10 @@ __all__ = [
     "ReadyResponse",
     "RefreshRequest",
     "SdkConfigResponse",
+    "SessionPage",
+    "SessionResponse",
+    "TimelineEvent",
+    "TimelinePage",
     "TokenResponse",
     "UserRegister",
     "WriteKeyCreate",

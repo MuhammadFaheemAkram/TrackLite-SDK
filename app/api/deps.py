@@ -38,6 +38,7 @@ from app.models import User
 from app.repositories import UserRepository
 from app.services import AuthService, MeService, MemberService, ProjectService, WriteKeyService
 from app.services.ingest_service import IngestService
+from app.services.people_service import PeopleService
 from app.services.auth_service import refuse_disabled
 
 # "An AsyncSession, created by get_db()".
@@ -128,9 +129,14 @@ async def get_ingest_service(db: DbSession) -> IngestService:
     return IngestService(db)
 
 
+async def get_people_service(db: DbSession, user: CurrentUser) -> PeopleService:
+    return PeopleService(db, user)
+
+
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 IngestServiceDep = Annotated[IngestService, Depends(get_ingest_service)]
 MeServiceDep = Annotated[MeService, Depends(get_me_service)]
 ProjectServiceDep = Annotated[ProjectService, Depends(get_project_service)]
 WriteKeyServiceDep = Annotated[WriteKeyService, Depends(get_write_key_service)]
 MemberServiceDep = Annotated[MemberService, Depends(get_member_service)]
+PeopleServiceDep = Annotated[PeopleService, Depends(get_people_service)]

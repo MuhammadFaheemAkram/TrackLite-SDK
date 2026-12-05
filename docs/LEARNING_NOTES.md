@@ -88,3 +88,43 @@ The dedupe race test first hung: the second request was waiting for the first on
 
 ### Batching is the whole game
 One process stored ~850 events/s at 1 event per request and ~8,500 at 100. Doubling the clients doubled the latency and added nothing: a CPU-bound process. The per-request overhead (HTTP, auth, a transaction, a COMMIT) is paid once per batch, so bigger batches win until the work per event dominates.
+
+---
+
+## Phase 3: Identity and Sessions
+
+### An event knows a device; a report wants a person
+The SDK only knows the install (`anonymousId`) and, after login, the app's user id. "Did people who saw pricing buy within a day?" needs both halves of Sara's story joined. The identity graph is a small table (`identities`: install → person) plus `people.user_id`, and ONE rule for an event's person: its user id if it has one, otherwise its install's person.
+
+### The rule that never bends
+Merging two people is forever; not merging only leaves some anonymous events with the wrong person. So two different user ids are never merged, and only anonymous people are ever folded into another. That also keeps merges one step deep, with no chains to follow.
+
+### Decide in memory, write in bulk
+`IdentityGraph` is pure Python: it reads a chunk's events and returns "create these people, give this one a user id, merge that one". New people get negative temporary ids until ONE insert gives them real ones (`RETURNING … sort_by_parameter_order=True` matches the ids to the rows). The rules are unit-tested without a database; the service only translates decisions into statements.
+
+### A watermark can skip rows
+`received_at` is set when the request ARRIVES, but its rows appear when it COMMITS. A slow batch received at 12:00:00.1 can commit after a fast one received at 12:00:00.2, and a worker that already moved past 12:00:00.2 never sees it. Two fixes together: read only up to `now − 2 min`, and let PostgreSQL end any ingest transaction after 20 s (`SET LOCAL transaction_timeout`). Then the lag is a guarantee, and the settings check it.
+
+### Commit the watermark with the work
+The watermark moves in the same transaction as the people and sessions it describes. A crash rolls back both, so the next run redoes the same events. That's what makes `event_count = event_count + n` safe for SDK sessions.
+
+### Try-lock, don't wait
+`pg_try_advisory_xact_lock` answers at once: a second worker skips its run instead of queueing behind the first one and then redoing nothing. The `_xact_` version releases itself at COMMIT, ROLLBACK, or when the connection dies.
+
+### Gaps and islands
+`lag(ts) OVER (PARTITION BY install ORDER BY ts)` gives each row the previous time. A `CASE` marks the rows that start an island (the first, or > 30 minutes later). `sum(mark) OVER (… ROWS UNBOUNDED PRECEDING)` turns the marks into island numbers: 1, 1, 1, 2, 2, 3. `GROUP BY island` gives the sessions.
+
+### Some results can be patched, others must be recomputed
+A count can take `+ n` from a late event. An island can't: one late event in a gap joins two sessions into one. So inferred sessions near new events are deleted and recomputed from the raw events. The range is widened by the gap and then to cover the deleted sessions, so nothing outside it can change.
+
+### A slow reference makes a fast query trustworthy
+`sessionize()` is ten obvious lines of Python. The test feeds random event streams to both it and the SQL, in random chunks and orders with the job running in between, and compares. Removing the gap widening made 11 of 12 random streams fail, plus the hand-written tests.
+
+### Prepared statements: the 6th run can be the slow one
+asyncpg prepares every statement. After 5 runs PostgreSQL may switch to a GENERIC plan (made without the actual values) and keep it. Our DELETE's generic plan was made while `sessions` was small and never analyzed, and it got slower as the table grew: 2 ms, then 193 ms, then 650 ms. An `EXPLAIN` in psql showed nothing wrong, because it plans fresh each time. What found it was timing each run of the statement inside the job. The fix for a batch statement whose best plan depends on its values: `SET LOCAL plan_cache_mode = force_custom_plan`. Planning costs well under a millisecond, and the statement runs a few times a minute.
+
+### Every index is paid for on every insert
+Two indexes for the timeline cost ingestion about 2–8 % (two more index entries per event). The partial one (`WHERE user_id IS NOT NULL`) costs nothing for anonymous events. Measure before and after: the noise between two runs was about 2 %.
+
+### Keyset pages across partitions
+`(ts, id) < (cursor_ts, cursor_id)` with `ORDER BY ts DESC, id DESC`: no OFFSET, no repeats, and `id` breaks ties between events of one batch. The cursor's day also goes in as `event_date <= …`, so PostgreSQL skips later partitions without opening them.

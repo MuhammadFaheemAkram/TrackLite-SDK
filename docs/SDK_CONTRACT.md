@@ -138,6 +138,17 @@ Per write key: a token bucket of **10,000 events**, refilled at **2,000 events p
 
 ---
 
+## Identity and sessions (what the server does with the ids, Phase 3)
+
+- **`anonymousId`**: made once per install and sent on EVERY event, before and after login. It is what lets the server join a person's pre-login events to their account.
+- **`userId`**: sent on every event after `setUserId()`, until `clearUser()`. An event with both ids links the install to the user. When a user id is present, the event belongs to that user, even on another user's install.
+- **Recommended:** `setUserId()` also tracks an event named `$identify`, so the link exists even if the app sends nothing else after login.
+- **On logout:** `clearUser()` should also start a NEW `anonymousId` (`TrackLite.reset()`, 7B). Otherwise the next person to use the device starts out as the previous user's install. The server never merges two users, so nothing breaks, but their anonymous events land with the wrong person.
+- **`sessionId`**: a new one when the app returns after more than `sessionTimeoutSeconds` (from `GET /v1/config`, 1800) in the background. Events without one are grouped by the server at 30-minute gaps instead.
+- People and sessions appear on the dashboard 2–3 minutes after the events (the server's worker builds them).
+
+---
+
 ## What changes in the SDKs (7A / 7B)
 
 The SDKs' public API stays the same (`track(name, Map<String, String>)`). The internal changes:

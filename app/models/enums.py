@@ -22,3 +22,15 @@ class ProjectRole(str, enum.Enum):
 
     OWNER = "OWNER"
     VIEWER = "VIEWER"
+
+
+class SessionSource(str, enum.Enum):
+    """
+    Where a session's boundaries came from (app/domain/sessions.py).
+
+        SDK        the events carried the SDK's sessionId: grouped by it
+        INFERRED   no sessionId: the server cut the install's events at 30-minute gaps
+    """
+
+    SDK = "SDK"
+    INFERRED = "INFERRED"

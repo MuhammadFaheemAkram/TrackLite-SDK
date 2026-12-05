@@ -38,6 +38,10 @@ from app.core.config import settings
 
 BENCHMARK_PROJECT = "Benchmark"
 CONTEXT = {"sdkName": "tracklite-bench", "sdkVersion": "0.0.1", "os": "Android", "osVersion": "15", "deviceModel": "Bench"}
+INSTALLS = 50
+# One session per fake install for the whole run (as a real SDK would send):
+# Phase 3's worker turns these into 50 SDK sessions, not one giant one.
+RUN_SESSIONS = [str(uuid.uuid4()) for _ in range(INSTALLS)]
 
 
 def iso(moment: datetime) -> str:
@@ -52,8 +56,8 @@ def make_body(size: int) -> bytes:
             "id": str(uuid.uuid4()),
             "name": "screen_viewed" if index % 2 else "button_tapped",
             "timestamp": iso(now - timedelta(seconds=index)),
-            "anonymousId": f"bench-install-{index % 50}",
-            "sessionId": "bench-session",
+            "anonymousId": f"bench-install-{index % INSTALLS}",
+            "sessionId": RUN_SESSIONS[index % INSTALLS],
             "properties": {"screen": "Home", "position": index, "experiment": "b"},
         }
         for index in range(size)

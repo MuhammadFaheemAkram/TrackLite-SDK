@@ -8,7 +8,7 @@ environment (dev, test, production) live here, never hard-coded in the code.
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # app/core/config.py -> go up 3 levels to reach the project root.
@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.2.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.3.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -119,9 +119,33 @@ class Settings(BaseSettings):
     worker_max_jobs: int = Field(default=10, ge=1)
     worker_shutdown_wait_seconds: int = Field(default=30, ge=1)
 
+    # --- People and sessions (Phase 3, app/services/derive_service.py) --------
+    # An ingest transaction is cut off by PostgreSQL after this long
+    # (SET LOCAL transaction_timeout). It normally takes milliseconds.
+    ingest_transaction_timeout_seconds: int = Field(default=20, ge=1)
+    # The worker only reads events received at least this long ago, so no
+    # batch that is still being written can commit BEHIND its watermark.
+    # Must exceed two ingest transactions (the missing-partition retry) plus
+    # some clock difference between servers: checked below.
+    derive_lag_seconds: int = Field(default=120, ge=1)
+    # One chunk = one transaction: at most this many events...
+    derive_chunk_events: int = Field(default=5000, ge=1)
+    # ...received within at most this much time (keeps each query to a
+    # small slice of the BRIN index on received_at, even in a big backlog).
+    derive_window_minutes: int = Field(default=10, ge=1)
+    # Chunks per job run (the job runs every minute and continues next time).
+    derive_max_chunks_per_run: int = Field(default=20, ge=1)
+
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"
     log_json: bool = False
+
+    @model_validator(mode="after")
+    def lag_covers_ingest(self) -> "Settings":
+        # A watermark is only safe if nothing can still commit behind it.
+        if self.derive_lag_seconds < 2 * self.ingest_transaction_timeout_seconds + 30:
+            raise ValueError("DERIVE_LAG_SECONDS must be at least 2 x INGEST_TRANSACTION_TIMEOUT_SECONDS + 30")
+        return self
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",

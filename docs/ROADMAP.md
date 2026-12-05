@@ -20,7 +20,7 @@
   - `GET /v1/config` with write-key auth, a content ETag and 304s; the demo project with the key from `.env`.
 
   55 tests. See [PHASE_1_SUMMARY.md](PHASE_1_SUMMARY.md).
-- **Phase 2 built** (2026-12-05), waiting for review:
+- **Phase 2 committed** (`398a551`, 2026-12-05):
   - `POST /v1/batch`: gzip, a 512 KB limit (zip bombs included), up to 100 events, one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code);
   - clock-skew correction with `sentAt`; the 31-days / 1-day rules on the corrected time;
   - `events` partitioned by day (the CORRECTED day, see the change below), partitions kept ready by the API, the worker and the ingest service; dedupe by id across neighbour days and racing copies;
@@ -28,6 +28,14 @@
   - contract fixtures + [SDK_CONTRACT.md](SDK_CONTRACT.md); first numbers: ~850 events/s at 1 per request, ~8,500 at 100 (one process).
 
   188 tests. See [PHASE_2_SUMMARY.md](PHASE_2_SUMMARY.md).
+- **Phase 3 built** (2026-12-05), waiting for review:
+  - the identity graph (`people`, `identities`): anonymous → user, merges, never two users merged (shared devices);
+  - sessions: SDK `sessionId` (upserted) or 30-minute gaps (gaps and islands, re-computed around late events);
+  - a worker job from a watermark, made safe by a 2-minute lag plus a 20 s `transaction_timeout` on ingest; a try-lock; a crash rolls back the watermark too;
+  - people, timeline and sessions endpoints with keyset pages;
+  - measured: the two new event indexes cost ingest 2–8 %; the job runs ~21,000 events/s on a hard mix after fixing a generic-plan trap (650 ms → 4 ms per DELETE).
+
+  262 tests. See [PHASE_3_SUMMARY.md](PHASE_3_SUMMARY.md).
 
 ---
 
@@ -105,6 +113,11 @@ Fake-era shortcuts the backend must replace:
 - **De-duplication** by `(project, event id)`. The events table is partitioned by day, and Postgres needs the partition key inside a unique key.
   - *Planned:* the day of the event's original client timestamp (identical on every retry).
   - **Changed in Phase 2:** the day of the CORRECTED time. A phone whose clock says 2015 would otherwise need a 2015 partition, and wrong clocks are exactly what the correction exists for. A retry can then land on a neighbouring day (a different skew near midnight), so ingestion also looks for the id on the day before and after. Only a retry whose correction moved by more than a day would be stored twice (documented in `app/services/ingest_service.py`).
+- **Identity (decided in Phase 3):**
+  - An event's person is the person of its `userId` if it has one, otherwise the person its `anonymousId` belongs to. It is resolved at query time through `identities`; nothing is written onto events.
+  - Two different user ids are never merged. Only anonymous people are merged into a user's person, leaving a `merged_into_id` pointer.
+  - Sessions belong to an install, not a person. Events with no install are in no session.
+  - The roadmap's sketch had `identities(project_id, anonymous_id, user_id, first_seen)`. The built version keeps the user id on `people` (one per person) and `identities` maps installs to people. Same information, and "at most one user id per person" becomes a unique index.
 - **Clock skew:** `corrected = receivedAt − (sentAt − timestamp)`. Events older than **31 days** or more than **1 day in the future** (after correction) are rejected (`TOO_OLD` / `IN_FUTURE`).
 - **The API answers only after Postgres has the events.** A 200 means "safe on the server". (Phase 8 measures the alternative: answer after a Redis Stream write, then a worker inserts. Faster, but a Redis crash could lose acknowledged events.)
 - **No IP addresses are stored.** We keep only what the SDK sends. Country/city from IP is out of scope.

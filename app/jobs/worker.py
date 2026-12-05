@@ -4,10 +4,11 @@ RoamReady): a separate process that runs TrackLite's scheduled jobs, with arq.
 
     arq app.jobs.worker.WorkerSettings          (next to the API: `fastapi dev` / uvicorn)
 
-Phase 2's jobs are both CRON jobs (app/jobs/maintenance_jobs.py):
+The jobs are CRON jobs (app/jobs/maintenance_jobs.py):
 
-    ensure_event_partitions   00:05 UTC every day, and at startup
-    flush_ingest_stats        every minute
+    ensure_event_partitions      00:05 UTC every day, and at startup
+    flush_ingest_stats           every minute (at :10)
+    derive_people_and_sessions   every minute (at :40), Phase 3
 
 CRON IN ARQ: `cron(function, minute=5, hour=0)` runs at 00:05. Each run's
 job id comes from its scheduled time, so two worker processes still run it
@@ -16,11 +17,12 @@ run_at_startup: a worker started at 09:00 doesn't wait until tomorrow's
 00:05 to make sure the partitions exist.
 
 THE API WORKS WITHOUT THE WORKER: it prepares partitions at startup and
-creates a missing one itself. Only the ingest stats wait for the worker
-(they stay in Redis for a day).
+creates a missing one itself. Ingestion never waits for the worker. What
+waits: the ingest stats (they stay in Redis for a day) and people and
+sessions (the watermark simply stays behind until the worker is back, then
+it catches up, 20 chunks per minute).
 
-Later phases add the rollups (Phase 4), identities and sessions (Phase 3),
-retention and data requests (Phase 6).
+Later phases add the rollups (Phase 4), retention and data requests (Phase 6).
 
 Android analogy: WorkManager's PeriodicWorkRequest, in its own process.
 """
@@ -34,7 +36,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.core.logging import setup_logging
 from app.core.redis_client import close_redis
-from app.jobs.maintenance_jobs import ensure_event_partitions, flush_ingest_stats
+from app.jobs.maintenance_jobs import derive_people_and_sessions, ensure_event_partitions, flush_ingest_stats
 
 
 def redis_settings() -> RedisSettings:
@@ -66,6 +68,9 @@ class WorkerSettings:
         cron(ensure_event_partitions, hour=0, minute=5, run_at_startup=True),
         # No minute given = every minute; at :10 seconds, past the minute's turn.
         cron(flush_ingest_stats, second=10),
+        # A slow run that is still going when the next minute's run starts
+        # (a big backlog): the advisory lock makes the second one skip.
+        cron(derive_people_and_sessions, second=40),
     ]
     on_startup = startup
     on_shutdown = shutdown

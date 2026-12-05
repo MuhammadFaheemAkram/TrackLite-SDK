@@ -62,7 +62,8 @@ app = FastAPI(
     description=(
         "Async FastAPI + PostgreSQL backend for the TrackLite analytics SDK (Android and iOS). "
         "Two APIs: the **dashboard API** under `/api/v1` (people log in, manage projects, members "
-        "and write keys; later phases add insights, funnels and retention) and the **SDK API** "
+        "and write keys, and look up the people who sent events: their timelines and sessions; "
+        "later phases add insights, funnels and retention) and the **SDK API** "
         "under `/v1` (apps authenticate with a project write key: `GET /v1/config` and "
         "`POST /v1/batch`, up to 100 events per request with one result per event)."
     ),

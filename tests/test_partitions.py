@@ -50,10 +50,13 @@ async def test_a_new_partition_gets_the_parent_indexes(drop_far_partitions):
         await session.commit()
         rows = await session.execute(text("SELECT indexdef FROM pg_indexes WHERE tablename = 'events_20270615' ORDER BY indexname"))
         definitions = list(rows.scalars())
-    assert len(definitions) == 3
+    assert len(definitions) == 5
     assert any("UNIQUE INDEX" in d and "(project_id, event_date, id)" in d for d in definitions)
     assert any("(project_id, name, ts)" in d for d in definitions)
     assert any("USING brin (received_at)" in d for d in definitions)
+    # Phase 3: a person's timeline (by install, by user; the second is partial).
+    assert any("(project_id, anonymous_id, ts)" in d for d in definitions)
+    assert any("(project_id, user_id, ts) WHERE (user_id IS NOT NULL)" in d for d in definitions)
 
 
 async def test_two_processes_at_once_do_not_collide(drop_far_partitions):

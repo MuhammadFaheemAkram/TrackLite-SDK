@@ -82,7 +82,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Identity, Index, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, Date, DateTime, ForeignKey, Identity, Index, String, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -104,6 +104,14 @@ class Event(Base):
         # are appended roughly in received_at order (the column grows with
         # time). Phase 4's "what arrived since the watermark?" uses it.
         Index("ix_events_received_at_brin", "received_at", postgresql_using="brin"),
+        # Phase 3: "the events of install A" and "the events of user U", in
+        # time order: a person's timeline, and re-computing an install's
+        # inferred sessions. Each index makes every INSERT a little slower
+        # (one more entry to write per event); docs/PHASE_3_SUMMARY.md has
+        # the measurement. Partial on user_id: anonymous events (most of
+        # them, in most apps) don't need an entry.
+        Index("ix_events_project_install_ts", "project_id", "anonymous_id", "ts"),
+        Index("ix_events_project_user_ts", "project_id", "user_id", "ts", postgresql_where=text("user_id IS NOT NULL")),
         # THE line that makes this table partitioned.
         {"postgresql_partition_by": "RANGE (event_date)"},
     )
