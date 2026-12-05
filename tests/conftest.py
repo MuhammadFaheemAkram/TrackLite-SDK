@@ -44,7 +44,9 @@ settings.redis_url = TEST_REDIS_URL
 from app.core.database import create_db_engine, get_db  # noqa: E402
 from app.core.security import hash_password  # noqa: E402
 from app.core.write_keys import clear_cache  # noqa: E402
+from app.core.live_hub import close_live_hub  # noqa: E402
 from app.core.redis_client import close_redis, get_redis  # noqa: E402
+from app.services.live_events import forget_quiet_projects  # noqa: E402
 from app.services.partitions import ensure_partitions  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Base, User  # noqa: E402
@@ -82,6 +84,7 @@ async def create_test_tables():
         await ensure_partitions(session, FROZEN_NOW.date())
         await session.commit()
     yield
+    await close_live_hub()
     await close_redis()
     async with test_engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
@@ -126,15 +129,21 @@ def empty_write_key_cache():
 async def empty_redis():
     """Before every test: Redis database 11 empty (token buckets, ingest counters)."""
     await get_redis().flushdb()
+    forget_quiet_projects()  # the live view's "nobody watching" memory (Phase 5)
     yield
+    # A fresh live hub for the next test: a test that failed with a viewer
+    # still subscribed would otherwise leave it there for the next one.
+    await close_live_hub()
 
 
 @pytest.fixture
 async def redis_down(monkeypatch):
     """Point the app at a port where no Redis listens: every Redis call fails fast."""
+    await close_live_hub()
     await close_redis()
     monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:1/11")
     yield
+    await close_live_hub()
     await close_redis()
     monkeypatch.setattr(settings, "redis_url", TEST_REDIS_URL)
 

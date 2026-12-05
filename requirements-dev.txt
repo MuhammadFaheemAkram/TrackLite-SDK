@@ -2,3 +2,5 @@
 pytest==9.2.0
 pytest-asyncio==1.5.0
 pyflakes==4.1.0
+# Phase 5: property-based tests (random event streams against a plain Python reference).
+hypothesis==6.170.28

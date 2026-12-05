@@ -36,13 +36,21 @@
   - measured: the two new event indexes cost ingest 2–8 %; the job runs ~21,000 events/s on a hard mix after fixing a generic-plan trap (650 ms → 4 ms per DELETE).
 
   262 tests. See [PHASE_3_SUMMARY.md](PHASE_3_SUMMARY.md).
-- **Phase 4 built** (2026-12-05), waiting for review:
+- **Phase 4 committed** (`f76f333`, 2026-12-05):
   - rollups in the project's local time (`rollup_hourly`, `rollup_daily_people`, `rollup_daily_event_people`), additive, built by a worker job that follows the people job's watermark; a rebuild when the time zone changes;
   - the insights API: events and people over time, breakdowns (top 10 + `$other`), DAU / WAU / MAU, an overview, event names;
   - HyperLogLog live uniques in Redis, fed at ingest;
   - measured on 10M events: counts ×1,600 faster from rollups, unique people ×4–7, DAU/WAU/MAU 16 s → 1.5 s with a sweep, HyperLogLog 0.6 % error.
 
   320 tests. See [PHASE_4_SUMMARY.md](PHASE_4_SUMMARY.md).
+- **Phase 5 built** (2026-12-05), waiting for review:
+  - funnels (2–6 steps, property filters, a window, every start tried, the furthest attempt per person, medians, a breakdown) in one SQL statement with one window function per step;
+  - retention by day / week cohorts from the rollups, periods counted from each person's own start, `complete` per cell;
+  - the live view: an SSE stream fed by Redis pub/sub, one subscription per API process, bounded queues, sampled and labelled, no database connection held;
+  - Hypothesis tests of the funnel SQL against a plain Python rule; retention against counting in Python;
+  - measured on 10M events: the worst funnel 105 s → 6.3 s (a frame exclusion made `max()` quadratic; a bad row estimate chose 8M index lookups), retention 0.2–1.4 s.
+
+  377 tests. See [PHASE_5_SUMMARY.md](PHASE_5_SUMMARY.md).
 
 ---
 
@@ -213,6 +221,11 @@ Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES /
    - Retention: first-seen cohorts by day / week, N-day / N-week return rates.
    - Live view: an SSE stream of incoming events (Redis pub/sub, sampled when busy).
    - Hypothesis tests: each SQL query vs a slow, obvious Python version on random event streams.
+   - **Decided when built:**
+     - funnels read raw events (exact times and order), at most 31 days to ENTER, the window (≤ 30 days) after that; retention reads only the rollups, so it covers all of history;
+     - funnel rule: every step-1 event starts an attempt, steps strictly later, the window counted from step 1 with its end included, each person counted once at their furthest attempt; up to 6 steps with property filters; the breakdown is the reported attempt's step-1 value;
+     - retention periods are counted from each person's own first day (cohorts still named by calendar day / Monday week); running periods say `complete: false`, unstarted ones are left out;
+     - the live view is an authenticated SSE endpoint fed by Redis pub/sub after the ingest COMMIT: one subscription per API process, a bounded queue per viewer (drop newest, counted), ≤ 20 events per message and ≤ 50 a second per viewer, `skipped` always sent; publishing pauses 2 s for a project nobody is watching; the route closes its database session before streaming.
 6. **Data lifecycle and governance.**
    - Retention: drop partitions older than the project's retention, after writing a compressed NDJSON archive of each day.
    - Tracking plan: allowed events and property types; unknown events are kept but flagged (`schema_violations`), or blocked if the project says so.

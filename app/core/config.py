@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.4.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.5.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -154,6 +154,19 @@ class Settings(BaseSettings):
     insights_max_hour_days: int = Field(default=31, ge=1)
     insights_max_days: int = Field(default=400, ge=1)
     insights_max_active_days: int = Field(default=92, ge=1)
+
+    # --- Funnels, retention, live view (Phase 5) ------------------------------
+    # Funnels read raw events, which are kept 31 days (the partitions).
+    funnel_max_days: int = Field(default=31, ge=1)
+    funnel_max_window_minutes: int = Field(default=30 * 24 * 60, ge=1)
+    retention_max_days: int = Field(default=400, ge=1)
+    # The live stream (GET /projects/{id}/events/live, app/core/live_hub.py).
+    live_heartbeat_seconds: float = Field(default=15.0, gt=0)
+    live_max_events_per_second: int = Field(default=50, ge=1)  # per viewer; the rest are counted as skipped
+    live_max_viewers: int = Field(default=500, ge=1)  # per API process
+    live_queue_size: int = Field(default=100, ge=1)  # messages waiting for one slow viewer
+    live_events_per_message: int = Field(default=20, ge=1)  # per published batch; the rest are counted
+    live_quiet_seconds: float = Field(default=2.0, ge=0)  # after a PUBLISH nobody heard, skip publishing this long
 
     @model_validator(mode="after")
     def lag_covers_ingest(self) -> "Settings":

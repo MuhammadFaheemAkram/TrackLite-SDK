@@ -38,7 +38,9 @@ from app.models import User
 from app.repositories import UserRepository
 from app.services import AuthService, MeService, MemberService, ProjectService, WriteKeyService
 from app.services.ingest_service import IngestService
+from app.services.funnel_service import FunnelService
 from app.services.insights_service import InsightsService
+from app.services.retention_service import RetentionService
 from app.services.people_service import PeopleService
 from app.services.auth_service import refuse_disabled
 
@@ -138,6 +140,14 @@ async def get_insights_service(db: DbSession, user: CurrentUser) -> InsightsServ
     return InsightsService(db, user)
 
 
+async def get_funnel_service(db: DbSession, user: CurrentUser) -> FunnelService:
+    return FunnelService(db, user)
+
+
+async def get_retention_service(db: DbSession, user: CurrentUser) -> RetentionService:
+    return RetentionService(db, user)
+
+
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 IngestServiceDep = Annotated[IngestService, Depends(get_ingest_service)]
 MeServiceDep = Annotated[MeService, Depends(get_me_service)]
@@ -146,3 +156,5 @@ WriteKeyServiceDep = Annotated[WriteKeyService, Depends(get_write_key_service)]
 MemberServiceDep = Annotated[MemberService, Depends(get_member_service)]
 PeopleServiceDep = Annotated[PeopleService, Depends(get_people_service)]
 InsightsServiceDep = Annotated[InsightsService, Depends(get_insights_service)]
+FunnelServiceDep = Annotated[FunnelService, Depends(get_funnel_service)]
+RetentionServiceDep = Annotated[RetentionService, Depends(get_retention_service)]

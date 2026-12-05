@@ -6,7 +6,14 @@ The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjec
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 4 (this version): rollups and insights.**
+**Phase 5 (this version): funnels, retention and the live view.**
+- **funnels**: 2–6 ordered steps (each with optional property filters) within a conversion window, every start tried and each person counted at their furthest attempt; conversion per step, the median time between steps, a breakdown by the first step's app version, OS or any property. One SQL statement, one window function per step;
+- **retention**: day or week cohorts (first seen, or first time doing an event), the share who came back (any event, or a chosen one) in each period after, periods counted from each person's own start, with `complete` for periods still running. Read from the rollups only;
+- the **live view**: `GET /projects/{id}/events/live`, a Server-Sent Events stream of the events arriving now, through Redis pub/sub: one subscription per API process, a small queue per viewer, sampled when busy (at most 50 events a second, the rest counted in `skipped`), no database connection held while streaming;
+- **Hypothesis** tests: the funnel SQL against a plain Python version on random event streams; retention against counting in Python;
+- measured on 10 million events.
+
+**Phase 4: rollups and insights.**
 - **rollup tables** built by the worker from a watermark that follows the people job's: events per local hour per event name, people per local day, people per event per day; a late event just adds to its old bucket;
 - the project's **local calendar**: hours and days cut in its time zone (Karachi's day starts at 19:00 UTC); changing the zone re-counts the project;
 - the **insights API**: events and unique people over time (hour / day / week / month, zero-filled), a **breakdown** by app version, OS or any property (top 10 + "$other"), **DAU / WAU / MAU** with a one-pass sweep, an overview of today against yesterday, the event names;
@@ -152,7 +159,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-320 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+377 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
 
 **Measure ingestion** (the API running; see the script's docstring for the rate limit):
 
@@ -172,9 +179,19 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/python -m scripts.measure_rollups
 ```
 
+**Measure funnels and retention on 10M events** (after `measure_rollups --keep`, which leaves its data in the test database):
+
+```bash
+.venv/bin/python -m scripts.measure_rollups --keep
+```
+
+```bash
+.venv/bin/python -m scripts.measure_funnels
+```
+
 ---
 
-## API (Phases 1–4)
+## API (Phases 1–5)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -206,6 +223,9 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `GET /projects/{id}/insights/active-users` | member | DAU / WAU / MAU per day; `?mode=exact` (people, rollups, ≤ 92 days) or `approx` (distinct ids, live, last 32 days; **503 LIVE_COUNTS_UNAVAILABLE** without Redis) |
 | `GET /projects/{id}/insights/overview` | member | today against yesterday (events, people), live people today, the top 5 events today |
 | `GET /projects/{id}/insights/event-names` | member | the last 30 days' event names, most frequent first |
+| `POST /projects/{id}/insights/funnel` | member | Phase 5: `{"steps": [{"event": "app_opened"}, {"event": "purchase", "where": {"plan": "pro"}}], "from", "to", "windowMinutes": 1440, "breakdown"}`: people, conversion and median seconds per step, `segments`, `processedUntil`. ≤ 31 days to enter, window ≤ 30 days |
+| `POST /projects/{id}/insights/retention` | member | `{"unit": "day"\|"week", "from", "to", "periods": 7, "startEvent", "returnEvent"}`: cohorts with `size` and one cell per started period (`people`, `rate`, `complete`), `rolledUpTo` |
+| `GET /projects/{id}/events/live` | member | an SSE stream (`text/event-stream`): `ready`, `events` (`events` + `skipped`), `: keep-alive` every 15 s, `closed`. **503 LIVE_UNAVAILABLE** without Redis or with too many viewers |
 
 A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action. Pages: pass `nextCursor` back as `?cursor=`; a cursor that isn't ours is a **422**. Insights ranges are whole local days (`?from=2026-11-06&to=2026-12-05`, both included); a backwards or too long range is **422 INVALID_RANGE**.
 
@@ -238,7 +258,8 @@ app/
       auth.py  me.py         dashboard accounts
       projects.py            projects, write keys, members
       people.py              people, their timelines and sessions
-      insights.py            NEW: charts: events over time, breakdowns, active users, overview
+      insights.py            charts (Phase 4); NEW: POST funnel, POST retention
+      live.py                NEW: GET events/live, the SSE stream (closes its DB session first)
       sdk.py                 GET /v1/config, POST /v1/batch
       health.py              /health, /ready
   core/
@@ -248,6 +269,7 @@ app/
     request_body.py          the size limit and gzip for POST /v1/batch (a custom route class)
     token_bucket.py          the per-key token bucket (a Lua script in Redis), fail open
     redis_client.py          one Redis client per process, short timeouts
+    live_hub.py              NEW: one pub/sub connection per process, a bounded queue per viewer
     http_cache.py            ETag from content, If-None-Match, 304
     cursors.py               opaque keyset-pagination cursors
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
@@ -260,6 +282,7 @@ app/
     events.py                the rules for one event + clock-skew correction (pure)
     identity.py              the identity rules: who is the same person (pure)
     sessions.py              the 30-minute gap rule, the tests' reference (pure)
+    funnels.py               NEW: the funnel rule, every start tried (pure; the tests' reference)
   jobs/                      the arq worker and its four cron jobs
   models/                    users, refresh_tokens, rate_limit_counters,
                              projects, project_members, write_keys,
@@ -279,15 +302,19 @@ app/
     ingest_stats.py          per-minute counters, Redis -> PostgreSQL
     derive_service.py        the worker job: events -> people, installs, sessions (watermark, chunks)
     people_service.py        reading people, timelines and sessions
-    rollup_service.py        NEW: the worker job: events -> rollups (one SQL statement per window)
-    insights_service.py      NEW: the charts' queries (rollups; raw events only for breakdowns)
-    live_uniques.py          NEW: HyperLogLog in Redis: PFADD at ingest, PFCOUNT for live uniques
+    rollup_service.py        the worker job: events -> rollups (one SQL statement per window)
+    insights_service.py      the charts' queries (rollups; raw events only for breakdowns)
+    live_uniques.py          HyperLogLog in Redis: PFADD at ingest, PFCOUNT for live uniques
+    funnel_service.py        NEW: the funnel in one SQL statement (one window function per step)
+    retention_service.py     NEW: cohorts and returns, from the rollups
+    live_events.py           NEW: PUBLISH after ingest (quiet when nobody listens), the SSE generator
 alembic/versions/            four migrations
 scripts/seed_demo_data.py    the demo accounts, project, key (and partitions)
 scripts/measure_ingest.py    events per second for 1, 20 and 100 events per request
 scripts/measure_derive.py    the people-and-sessions job on a hard mix (test database)
-scripts/measure_rollups.py   NEW: raw events vs rollups on 10M events, HyperLogLog's error
-tests/                       320 tests (conftest.py explains the fixtures)
+scripts/measure_rollups.py   raw events vs rollups on 10M events, HyperLogLog's error
+scripts/measure_funnels.py   NEW: funnels and retention on the same 10M events
+tests/                       377 tests (conftest.py explains the fixtures)
 tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send
 ```
 
@@ -349,6 +376,8 @@ SDK:  POST /v1/batch          Content-Encoding: gzip     Authorization: Bearer t
      g. Redis: HINCRBY tl:ingest:<project>:<minute> accepted 18 …         (best effort)
      h. Redis: PFADD tl:hll:<project>:<local day> "a:install-1" "u:42" …   (Phase 4: live uniques,
         the ACCEPTED events only, best effort)
+     i. Redis: PUBLISH tl:live:<project> {"events": [≤ 20], "total": 18}    (Phase 5: the live view;
+        nobody listening -> this process stays quiet for that project for 2 s)
 6. 200 {"accepted": 18, "duplicates": 1, "rejected": 1, "results": [ one per event, in order ]}
 ```
 
@@ -418,6 +447,51 @@ Measured on 10M events (`scripts/measure_rollups.py`; details in [docs/PHASE_4_S
 Built from scratch at ~23,000 events/s. HyperLogLog's daily error averaged 0.6 % (worst 0.9 %) in 14 KB a day.
 
 ---
+
+## One Funnel, Start to Finish
+
+`POST /insights/funnel` with `app_opened → viewed_pricing → purchase`, window 1 day, entering Nov 6 – Dec 5, in a project on UTC:
+
+```text
+1. ProjectAccess (VIEWER); local days -> UTC instants; the people job's watermark
+2. ONE statement:
+   candidates   events of the 3 names, partitions Nov 6 .. Dec 6 (the window after the last day),
+                received_at <= watermark, each with its step (unnest of names + filters)
+                and its person (the user's person, else the install's)
+   level1       a step-1 event in the range        -> path [09:00]
+   level2       max(path at step 1) over this person's STRICTLY EARLIER events,
+                + this event if within the window   -> path [09:00, 09:05]
+   level3       the same for step 3                 -> path [09:00, 09:05, 09:30]
+   chosen       each person's furthest path (DISTINCT ON person)
+   SELECT       count per step (FILTER), median seconds between steps (percentile_cont)
+3. conversion from the previous step and from the first, in Python
+```
+
+Measured on 10M events (`scripts/measure_funnels.py`; details in [docs/PHASE_5_SUMMARY.md](docs/PHASE_5_SUMMARY.md)):
+
+| Funnel | First version | Now |
+| --- | --- | --- |
+| 3 steps over the most common event, 30 days (4.1M candidate events) | 105 s | 6.3 s |
+| the same, 7 days | 6.1 s | 1.1 s |
+| 6 steps over rarer events, 30 days | 47 s | 3.6 s |
+| Retention, 14 daily cohorts of 50,000 people (rollups) | | 0.7 s |
+
+Two changes, both found with `EXPLAIN ANALYZE`: a window frame without `EXCLUDE GROUP` (which made `max()` quadratic), and a property filter written so the planner's row estimate leads it to hash joins.
+
+---
+
+## Design Decisions (Phase 5)
+
+- **Funnels from raw events, retention from the rollups.** A funnel needs each event's exact time and order, so it reads raw events: only the step names, only the partitions the range touches, at most 31 days to enter. Retention only needs "was this person active on that day", which the rollups already keep for all of history.
+- **Every start tried; each person counted once, at their furthest attempt.** Someone who gave up on Monday and bought on Tuesday converted. One pass is enough because the latest start at each step can reach whatever an earlier one could (`max()` of arrays).
+- **Strictly later, window end included.** Two events at the same moment are never two steps (the SDK can stamp a batch with one time); a purchase exactly 24 h after opening is inside a 1-day window.
+- **The breakdown is the first step's value.** "Funnel by app version" means the version the attempt started on, the reported attempt's own step-1 event.
+- **Only processed events.** A funnel needs every event's person (merges included), so it reads up to the people job's watermark (`processedUntil`), like the timeline.
+- **Retention periods from each person's own first day.** Cohorts are calendar days or Monday weeks; "day 1" or "week 1" is counted from the person's start. Periods not started for anyone are left out; running ones say `complete: false`.
+- **Pub/sub for the live view, not a Redis Stream.** Nothing needs replaying: the events are in PostgreSQL. PUBLISH after the COMMIT, so a rolled-back batch is never shown. One pub/sub connection and a bounded queue per viewer per process; a slow viewer loses the newest and is told.
+- **Sampled and labelled.** At most 20 events per published message and 50 a second per viewer; `skipped` says how many weren't shown.
+- **Nobody watching, nothing published.** PUBLISH returns how many heard it; 0 means quiet for 2 s for that project in that process. Accepted: a new viewer can miss its first 2 s.
+- **The stream holds no database connection.** Access is checked, then the session is closed before the first byte.
 
 ## Design Decisions (Phase 4)
 
@@ -510,3 +584,11 @@ Built from scratch at ~23,000 events/s. HyperLogLog's daily error averaged 0.6 %
 18. In `rollup_service.py`, change `rollup_hourly.events + excluded.events` to `excluded.events` and run `tests/test_rollups.py`. Which tests fail, and what would a real dashboard have shown?
 19. On paper: a person active on Dec 1, Dec 3 and Dec 20. Write the +1 / −1 rows of the sweep for WAU, then the running sum from Dec 1 to Dec 28.
 20. `EXPLAIN ANALYZE` the breakdown query for 7 days and for 30 days (`scripts/measure_rollups.py` prints both). How many partitions does each read?
+
+**Phase 5:**
+
+21. On paper: a person with `app_opened` at 09:00, `pricing` at 09:05, `app_opened` the next day at 10:00, `pricing` at 10:01, `purchase` at 10:30. With a 1-day window, which attempt is reported, and what are its times between steps? Check with `steps_reached` in `app/domain/funnels.py`.
+22. In `funnel_service.py`, change `INTERVAL '1 microsecond' PRECEDING` to `CURRENT ROW` and run `tests/test_funnels.py`. Read one failure: what did two events at the same moment do?
+23. Open the live stream with curl (the command is at the top of `app/api/routes/live.py`), then send a batch with the demo key. Send the same batch again: why does nothing new appear?
+24. In Swagger, `POST insights/retention` with `{"unit": "week", "periods": 3}`. Which cells say `complete: false`, and why is week 0 one of them?
+25. Set `LIVE_MAX_EVENTS_PER_SECOND=2` in `.env`, restart, open the stream and send a batch of 5 events. What does `skipped` say, and where did the other events go?

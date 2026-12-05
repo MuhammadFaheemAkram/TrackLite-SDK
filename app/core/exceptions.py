@@ -217,6 +217,13 @@ class LiveCountsUnavailableError(AppError):
     code = "LIVE_COUNTS_UNAVAILABLE"
 
 
+class LiveUnavailableError(AppError):
+    """503 (Phase 5): the live stream needs Redis, or this process has as many viewers as it allows."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "LIVE_UNAVAILABLE"
+
+
 class InvalidGzipError(AppError):
     """400 INVALID_GZIP: Content-Encoding says gzip, but the bytes aren't (or are cut short)."""
 

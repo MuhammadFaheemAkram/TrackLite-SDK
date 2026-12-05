@@ -169,3 +169,61 @@ On 10M events, counts got 1,600× faster and unique people only 4–7×. A count
 
 ### Try the obvious speed-ups, then keep what the numbers keep
 For the slow people query I tried a hash DISTINCT (slower), joining only merged people (no change) and more `work_mem` (17 %). None went in. For DAU/WAU/MAU, counting starts and ends per day instead of a UNION ALL of change rows saved 20 %, with the same answers, so that one went in. Every variant was checked to give identical results before its time counted.
+
+---
+
+## Phase 5: Funnels, Retention and the Live View
+
+### A funnel question has more than one honest answer
+"Opened, then viewed pricing, then bought, within a day" sounds exact. It isn't until you decide: does the same step twice count? Does a second try on Tuesday replace Monday's? Must steps be strictly later, or can two events at the same millisecond chain? TrackLite's answer: every step-1 event starts an attempt, steps must be strictly later and inside the window (its end included), and each person counts once, at their furthest attempt. Write the rule down first (`app/domain/funnels.py`, plain Python), then make the SQL agree with it.
+
+### Keep only the attempt that can still win
+Trying every start is O(starts × events) per person. But a LATER start has more of its window left, so whatever an earlier attempt at the same step could still reach, the later one can reach too. So at each step only the latest start matters, and one pass in time order is enough (ClickHouse's `windowFunnel()` does the same).
+
+### Arrays as sortable tuples
+An attempt is stored as an array of its step times: `[09:00, 09:05]`. PostgreSQL compares arrays element by element, so `max(path)` picks the latest START in one aggregate. The same array then gives the time between steps for the median. Data shaped for the comparison you need saves a self-join.
+
+### Window frames say exactly which rows are "before"
+"This person's events strictly earlier than this one" is `max(path) OVER (PARTITION BY person ORDER BY ts RANGE BETWEEN UNBOUNDED PRECEDING AND INTERVAL '1 microsecond' PRECEDING)`. A frame ending at `CURRENT ROW` would also see other events at the same moment, and two events in one millisecond would chain into two steps. Switching it on purpose fails two hand tests and the Hypothesis test.
+
+### The same frame, ten times slower
+I first wrote "strictly earlier" as `… AND CURRENT ROW EXCLUDE GROUP`: the same rows. On 10M events the funnel took 101 s, 94 s of it in the two window functions. With a frame EXCLUSION, PostgreSQL can't keep a running aggregate: it recomputes `max()` over the whole frame for every row, which is quadratic in a person's events (and analytics data always has a few very active users). With an offset frame end and an unbounded start the frame only grows, so `max()` is kept running: 11 s, the window functions 3 s. `EXPLAIN ANALYZE` showed where the time went; the 7-day test (6 s) had hidden it.
+
+### When the planner guesses wrong, fix the guess
+PostgreSQL can't look inside a JSON filter, so it assumes `properties @> filter` keeps 0.1 % of rows. It planned for 2,588 funnel candidates, got 4.1M, and looked up each one's person with an index probe (8M probes, 3.5 s). Turning nested loops off would fix this query and hurt the next one (a rare funnel in a huge project). Instead, `CASE WHEN filter = '{}' THEN true ELSE properties @> filter END` gives the planner a guess it can work with (128k rows), and it picks hash joins by itself: 10.1 s → 7.5 s. Compare `rows=` (estimated) with `actual … rows=` in EXPLAIN ANALYZE: a factor of 1,000 between them is the bug.
+
+### Hypothesis: a generator finds the cases you didn't think of
+The hand tests cover the cases I imagined. A Hypothesis test generates random event streams (same moments, repeated steps, merges, edges of the window and of the range) and checks the SQL against the Python rule. It shrinks a failure to the smallest stream that still fails. It found a bug in my TEST first: every example used the same arrival time, so the people job's watermark had already passed it.
+
+### Random data must make the edges likely
+My first Hypothesis test caught NONE of the four funnel bugs I planted: random minutes over two days almost never put two events at the same moment, or a step exactly at the window's end. Putting times and windows on a 2-hour grid, and giving each person 20–60 events instead of a few, made those cases common. Then it caught all four, from an empty Hypothesis database, in 7 seconds. A property test is only as good as the inputs it's likely to generate; plant bugs to find out.
+
+### A surviving mutant can mean dead code
+Removing the funnel's `COALESCE(merged_into_id, …)` broke no test, and no test COULD break: a merge re-points the install's identity to the kept person, so live events never reach a merged-away one. The fix was deleting the line (one join fewer over millions of rows), not writing a test. The same COALESCE in retention is needed, because rollup rows keep the person id they were written with, and its mutant fails 8 tests.
+
+### A race test that can't race proves nothing
+The test for the hub's lock passed without the lock. On an open connection, redis-py's SUBSCRIBE writes to the socket and returns without ever yielding to the event loop, so nothing could interleave. A race needs a real wait between the check and the act: a slow network. The test now makes each SUBSCRIBE take 50 ms and starts from a fresh hub, and it fails without the lock.
+
+### Retention periods belong to the person, not the calendar
+"Day 1" for someone who started at 23:50 is the next day, ten minutes later. For weeks the choice matters more: counting calendar weeks would put a Sunday starter's Monday visit in "week 1". TrackLite counts each person's periods from their own first day, and names the cohort after its calendar day or week.
+
+### Say whether a number can still change
+A retention cell for a period that's still running looks like a drop. `complete: false` tells the dashboard to draw it differently, and periods that haven't started for anyone aren't sent at all (a 0 % there would be a lie).
+
+### Pub/sub is fire-and-forget, and that's the right tool here
+Redis PUBLISH delivers to whoever is subscribed RIGHT NOW and keeps nothing. That's wrong for data (a Stream or the database is for that) and right for a live view: a viewer who wasn't there doesn't want history, and the events are safely in PostgreSQL already. Publishing happens after the COMMIT, so the live view never shows an event that later rolled back.
+
+### One subscription per process, a queue per viewer
+A Redis connection per open dashboard would run out of connections. The hub keeps ONE pub/sub connection per API process, subscribes to a project's channel when its first viewer arrives, and fans messages out to small per-viewer queues. A slow viewer's queue fills and it loses the NEWEST messages (counted in `skipped`), never slowing ingest or the other viewers.
+
+### A streaming response must not hold a database connection
+FastAPI keeps a dependency's session open until the response ends, and an SSE response may last an hour. 100 open dashboards would take every connection in the pool. The live route checks access, then closes its session before it starts streaming; a real-server test checks `pool.checkedout() == 0` while the stream is open.
+
+### Sampled is fine if you say so
+A project ingesting 5,000 events a second can't show all of them on a phone. The stream shows at most 50 a second and sends `skipped` with every message. A live view is for "is it working?"; the counts are in the charts.
+
+### Don't publish into the void
+PUBLISH answers with the number of subscribers it reached. When that's 0, this process skips publishing for that project for 2 seconds. A busy project nobody watches then costs one PUBLISH every 2 s, not one per batch. The price, written down: a new viewer may miss up to 2 s of events.
+
+### An asyncio race needs an `await` between check and act
+Two first viewers of a project: both see "no viewers yet", both SUBSCRIBE, and the second replaces the first's viewer set. In asyncio that only happens if there's an `await` between the check and the write (the SUBSCRIBE is one). The hub's `asyncio.Lock` closes it, and `asyncio.gather` of two subscribes is a test that fails without the lock.

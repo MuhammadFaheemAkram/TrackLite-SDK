@@ -5,6 +5,8 @@ Insights: the dashboard's charts (Phase 4, under /api/v1, any project member).
     GET  /projects/{id}/insights/active-users    DAU / WAU / MAU per day; ?mode=exact|approx
     GET  /projects/{id}/insights/overview        today against yesterday, live people, top events
     GET  /projects/{id}/insights/event-names     the event picker: last 30 days, most frequent first
+    POST /projects/{id}/insights/funnel          Phase 5: step 1 -> 2 -> 3 in order, within a window
+    POST /projects/{id}/insights/retention       Phase 5: cohorts and how many came back
 
 Ranges are whole days in the project's time zone (?from=2026-11-06&to=2026-12-05,
 both included); app/schemas/insights.py explains buckets and freshness.
@@ -19,8 +21,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import InsightsServiceDep
+from app.api.deps import FunnelServiceDep, InsightsServiceDep, RetentionServiceDep
 from app.api.openapi_errors import errors
+from app.schemas.funnels import FunnelRequest, FunnelResponse, RetentionRequest, RetentionResponse
 from app.schemas.insights import ActiveUsers, CountMode, EventInsights, EventNames, Interval, Overview
 from app.services.insights_service import BREAKDOWN_PATTERN
 
@@ -80,3 +83,24 @@ async def overview(project_id: uuid.UUID, service: InsightsServiceDep):
 @router.get("/event-names", response_model=EventNames)
 async def event_names(project_id: uuid.UUID, service: InsightsServiceDep):
     return await service.event_names(project_id)
+
+
+@router.post("/funnel", response_model=FunnelResponse)
+async def funnel(project_id: uuid.UUID, request: FunnelRequest, service: FunnelServiceDep):
+    """
+    Phase 5. People who entered with step 1 between `from` and `to` (local
+    days, at most 31: raw events are kept 31 days), and how many then did
+    each next step IN ORDER within `windowMinutes` of step 1. A person who
+    tried several times counts once, by their furthest attempt.
+    """
+    return await service.run(project_id, request)
+
+
+@router.post("/retention", response_model=RetentionResponse)
+async def retention(project_id: uuid.UUID, request: RetentionRequest, service: RetentionServiceDep):
+    """
+    Phase 5. Cohorts by each person's first day (or first `startEvent`),
+    and how many came back (`returnEvent`, or anything) in each later
+    day / week, counted from their own start.
+    """
+    return await service.run(project_id, request)

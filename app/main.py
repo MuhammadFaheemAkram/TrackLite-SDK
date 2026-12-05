@@ -26,6 +26,7 @@ from app.core.database import SessionLocal, engine
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
+from app.core.live_hub import close_live_hub
 from app.core.redis_client import close_redis
 from app.services.partitions import ensure_partitions
 
@@ -51,6 +52,7 @@ async def lifespan(api: FastAPI) -> AsyncIterator[None]:
 
     yield  # the app serves requests while we're paused here
 
+    await close_live_hub()  # ends every live stream (Phase 5)
     await close_redis()
     await engine.dispose()
 

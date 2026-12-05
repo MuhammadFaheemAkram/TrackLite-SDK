@@ -32,7 +32,7 @@ DESCRIPTIONS = {
     422: "Invalid input (`VALIDATION_ERROR`, with `errors`) or a rule refused it (`BUSINESS_RULE` and specific codes).",
     428: "If-Match is required for this change (`PRECONDITION_REQUIRED`).",
     429: "Too many requests: wait `Retry-After` seconds (`RATE_LIMITED`).",
-    503: "A dependency is down: the live (approximate) counts need Redis (`LIVE_COUNTS_UNAVAILABLE`). Use mode=exact.",
+    503: "A dependency is down: the live (approximate) counts need Redis (`LIVE_COUNTS_UNAVAILABLE`). Use mode=exact. The live stream needs it too (`LIVE_UNAVAILABLE`).",
 }
 
 
