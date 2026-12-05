@@ -146,7 +146,8 @@ async def clean_tables():
     async with test_engine.begin() as connection:
         await connection.execute(
             text("TRUNCATE users, refresh_tokens, rate_limit_counters, projects, project_members, write_keys, "
-                "events, event_contexts, ingest_stats, people, identities, sessions, worker_watermarks "
+                "events, event_contexts, ingest_stats, people, identities, sessions, worker_watermarks, "
+                "rollup_hourly, rollup_daily_people, rollup_daily_event_people, rollup_rebuilds "
                 "RESTART IDENTITY CASCADE")
         )
 

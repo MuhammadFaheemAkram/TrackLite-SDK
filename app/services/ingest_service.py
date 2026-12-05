@@ -8,7 +8,8 @@ INGESTION (Phase 2): one POST /v1/batch, from JSON to rows.
        tomorrow's partitions of each event's day)
     5. the rest: ONE multi-row INSERT ... ON CONFLICT DO NOTHING RETURNING id
     6. COMMIT, then answer: ACCEPTED (returned by the INSERT) or DUPLICATE
-    7. count the batch in Redis (best effort, after the commit)
+    7. count the batch in Redis (best effort, after the commit), and add the
+       accepted events' ids to the live unique counts (Phase 4, HyperLogLog)
 
 The answer is sent only after the COMMIT: a 200 means "safe in PostgreSQL",
 and the SDK may delete its copies. (Phase 8 measures the faster alternative,
@@ -75,6 +76,7 @@ from app.domain.events import Rejection, ValidEvent, clock_offset, echo_id, vali
 from app.models import Event, EventContext
 from app.schemas.batch import BatchContext, BatchRequest, BatchResponse, EventResult, EventStatus
 from app.services.ingest_stats import record_batch
+from app.services.live_uniques import record_uniques
 from app.services.partitions import create_missing_partitions
 
 logger = logging.getLogger(__name__)
@@ -98,7 +100,7 @@ class IngestService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def ingest(self, project_id: uuid.UUID, batch: BatchRequest) -> BatchResponse:
+    async def ingest(self, project_id: uuid.UUID, batch: BatchRequest, time_zone: str = "UTC") -> BatchResponse:
         received_at = clock.utc_now()
         offset = clock_offset(batch.sent_at, received_at)
         max_age = timedelta(days=settings.max_event_age_days)
@@ -150,6 +152,8 @@ class IngestService:
         # 7: the per-minute counters (never fails the request: see ingest_stats.py).
         if final_results:
             await record_batch(get_redis(), project_id, clock.utc_now(), accepted, duplicates, rejected_codes)
+        # Only the ACCEPTED ones: a duplicate's id was added the first time.
+        await record_uniques(get_redis(), project_id, time_zone, [event for _, event in valid if event.id in inserted])
 
         return BatchResponse(accepted=accepted, duplicates=duplicates, rejected=rejected, results=final_results)
 

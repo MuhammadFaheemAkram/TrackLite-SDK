@@ -53,6 +53,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import clock
 from app.core.config import settings
 from app.core.exceptions import UnauthorizedError
+from app.models.project import Project
 from app.models.write_key import SHOWN_PREFIX_LENGTH, WRITE_KEY_PREFIX, WriteKey
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,10 @@ class WriteKeyIdentity:
 
     project_id: uuid.UUID
     key_id: uuid.UUID
+    # Phase 4: the project's reporting time zone, so ingestion can file the
+    # live (HyperLogLog) counts under the project's LOCAL day. Cached with
+    # the key: a time-zone change reaches the live counts within a minute.
+    time_zone: str = "UTC"
 
 
 @dataclass(frozen=True)
@@ -153,7 +158,9 @@ async def authenticate_write_key(db: AsyncSession, plain_key: str | None) -> Wri
 
     row = (
         await db.execute(
-            select(WriteKey.id, WriteKey.project_id, WriteKey.last_used_at).where(
+            select(WriteKey.id, WriteKey.project_id, WriteKey.last_used_at, Project.time_zone)
+            .join(Project, Project.id == WriteKey.project_id)
+            .where(
                 WriteKey.key_hash == key_hash,
                 WriteKey.revoked_at.is_(None),
             )
@@ -163,7 +170,7 @@ async def authenticate_write_key(db: AsyncSession, plain_key: str | None) -> Wri
         _cache.pop(key_hash, None)  # an expired entry of a key revoked since
         raise InvalidWriteKeyError(INVALID_KEY_MESSAGE)
 
-    identity = WriteKeyIdentity(project_id=row.project_id, key_id=row.id)
+    identity = WriteKeyIdentity(project_id=row.project_id, key_id=row.id, time_zone=row.time_zone)
     await _touch_last_used(db, row.id, row.last_used_at, now)
 
     if len(_cache) >= MAX_CACHED_KEYS:

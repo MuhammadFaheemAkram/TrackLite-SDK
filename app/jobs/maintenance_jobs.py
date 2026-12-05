@@ -6,12 +6,15 @@ The worker's CRON jobs:
     flush_ingest_stats           every minute: finished minutes Redis -> ingest_stats
     derive_people_and_sessions   every minute (Phase 3): new events -> people,
                                  identities and sessions
+    build_rollups                every minute (Phase 4): new events -> the hourly
+                                 and daily rollups the charts read
 
 All are safe to run twice, or on two workers at once:
   - partitions: an advisory lock, then "create only what's missing";
   - stats: totals are OVERWRITTEN, never added (app/services/ingest_stats.py);
-  - people and sessions: a TRY lock (the second one skips), and a watermark
-    committed with the rows (app/services/derive_service.py).
+  - people and sessions, rollups: a TRY lock (the second one skips), and a
+    watermark committed with the rows (app/services/derive_service.py,
+    app/services/rollup_service.py).
 That's the rule for every scheduled job: a crash, a retry or a second
 worker must never double anything.
 """
@@ -22,6 +25,7 @@ from app.core import clock
 from app.core.redis_client import get_redis
 from app.services.derive_service import derive_people_and_sessions as derive
 from app.services.ingest_stats import flush_settled_minutes
+from app.services.rollup_service import build_rollups as build
 from app.services.partitions import ensure_partitions
 
 logger = logging.getLogger(__name__)
@@ -63,4 +67,23 @@ async def derive_people_and_sessions(ctx: dict) -> int:
         )
     if report.shared_device_events:
         logger.info("People and sessions: %d event(s) from an install that belongs to another user", report.shared_device_events)
+    return report.events
+
+
+async def build_rollups(ctx: dict) -> int:
+    async with ctx["sessions"]() as session:
+        report = await build(session)
+    if report.busy:
+        logger.info("Rollups: another worker is on it, skipping this run")
+    elif report.events or report.rebuilt_projects:
+        rate = report.events / report.seconds if report.seconds else 0
+        logger.info(
+            "Rollups: %d events in %d window(s), %.1f s (%.0f events/s); %d project(s) rebuilt; %s",
+            report.events,
+            report.windows,
+            report.seconds,
+            rate,
+            report.rebuilt_projects,
+            "caught up" if report.caught_up else "more next run",
+        )
     return report.events

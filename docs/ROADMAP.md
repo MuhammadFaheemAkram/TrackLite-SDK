@@ -28,7 +28,7 @@
   - contract fixtures + [SDK_CONTRACT.md](SDK_CONTRACT.md); first numbers: ~850 events/s at 1 per request, ~8,500 at 100 (one process).
 
   188 tests. See [PHASE_2_SUMMARY.md](PHASE_2_SUMMARY.md).
-- **Phase 3 built** (2026-12-05), waiting for review:
+- **Phase 3 committed** (`16a053c`, 2026-12-05):
   - the identity graph (`people`, `identities`): anonymous → user, merges, never two users merged (shared devices);
   - sessions: SDK `sessionId` (upserted) or 30-minute gaps (gaps and islands, re-computed around late events);
   - a worker job from a watermark, made safe by a 2-minute lag plus a 20 s `transaction_timeout` on ingest; a try-lock; a crash rolls back the watermark too;
@@ -36,6 +36,13 @@
   - measured: the two new event indexes cost ingest 2–8 %; the job runs ~21,000 events/s on a hard mix after fixing a generic-plan trap (650 ms → 4 ms per DELETE).
 
   262 tests. See [PHASE_3_SUMMARY.md](PHASE_3_SUMMARY.md).
+- **Phase 4 built** (2026-12-05), waiting for review:
+  - rollups in the project's local time (`rollup_hourly`, `rollup_daily_people`, `rollup_daily_event_people`), additive, built by a worker job that follows the people job's watermark; a rebuild when the time zone changes;
+  - the insights API: events and people over time, breakdowns (top 10 + `$other`), DAU / WAU / MAU, an overview, event names;
+  - HyperLogLog live uniques in Redis, fed at ingest;
+  - measured on 10M events: counts ×1,600 faster from rollups, unique people ×4–7, DAU/WAU/MAU 16 s → 1.5 s with a sweep, HyperLogLog 0.6 % error.
+
+  320 tests. See [PHASE_4_SUMMARY.md](PHASE_4_SUMMARY.md).
 
 ---
 
@@ -145,6 +152,7 @@ Fake-era shortcuts the backend must replace:
 - `identities` (project_id, anonymous_id, user_id, first_seen): the identity graph
 - `sessions` (project_id, session_id, person_id, started_at, ended_at, event_count)
 - `rollup_hourly` (project_id, hour, name, events, uniques), `rollup_daily_people` (project_id, day, person_id), `aggregation_watermarks`
+  (built in Phase 4 as `rollup_hourly` (counts only), `rollup_daily_people`, `rollup_daily_event_people`, `rollup_rebuilds`, and the shared `worker_watermarks`; see the change below)
 - `tracking_plan_events` / `tracking_plan_properties`, `schema_violations`
 - `data_requests` (export / deletion per person, status, file)
 
@@ -196,6 +204,7 @@ Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES /
    - Per-person event timeline (`/people/{id}/events`).
 4. **Rollups and the insights API.**
    - Hourly rollups (events and unique people per event name) and daily active people, built incrementally; late events re-open only the buckets they touch.
+   - **Changed when built:** unique people are kept per DAY (per event name, and overall), not per hour. Per-hour uniques would be almost as many rows as the events, and no chart needs uniques finer than a day. Every rollup is additive, so late events ADD to their buckets instead of re-opening them.
    - Event counts over time with a property breakdown (top 10 values + "other"), in the project's time zone; DAU / WAU / MAU.
    - HyperLogLog in Redis for live approximate uniques, compared with the exact numbers.
    - Measured on 10M generated events: raw scan vs rollup (`EXPLAIN ANALYZE`), partition pruning.

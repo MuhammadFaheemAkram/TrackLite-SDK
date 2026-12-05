@@ -91,6 +91,12 @@ class BusinessRuleError(AppError):
     code = "BUSINESS_RULE"
 
 
+class InvalidRangeError(BusinessRuleError):
+    """422 (Phase 4): an insights date range that is backwards, too long, or outside the kept data."""
+
+    code = "INVALID_RANGE"
+
+
 class NotFoundError(AppError):
     """The requested item does not exist (or isn't visible to you) -> 404."""
 
@@ -202,6 +208,13 @@ class UnsupportedEncodingError(AppError):
 
     status_code = status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
     code = "UNSUPPORTED_ENCODING"
+
+
+class LiveCountsUnavailableError(AppError):
+    """Phase 4: the approximate (Redis) counts were asked for, and Redis is down. The exact ones still work."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = "LIVE_COUNTS_UNAVAILABLE"
 
 
 class InvalidGzipError(AppError):

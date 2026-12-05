@@ -6,7 +6,14 @@ The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjec
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 3 (this version): identity and sessions.**
+**Phase 4 (this version): rollups and insights.**
+- **rollup tables** built by the worker from a watermark that follows the people job's: events per local hour per event name, people per local day, people per event per day; a late event just adds to its old bucket;
+- the project's **local calendar**: hours and days cut in its time zone (Karachi's day starts at 19:00 UTC); changing the zone re-counts the project;
+- the **insights API**: events and unique people over time (hour / day / week / month, zero-filled), a **breakdown** by app version, OS or any property (top 10 + "$other"), **DAU / WAU / MAU** with a one-pass sweep, an overview of today against yesterday, the event names;
+- **HyperLogLog** in Redis for live approximate uniques, fed at ingest, ~0.8 % error in 12 KB a day;
+- measured on 10 million events: raw scans against rollups, the build speed, HyperLogLog's real error.
+
+**Phase 3: identity and sessions.**
 - the **identity graph**: an install's anonymous events and the same person's logged-in events, on every device, become ONE person (`people`, `identities`); two different users are never merged, even on a shared tablet;
 - **sessions**: grouped by the SDK's `sessionId`, or cut at 30-minute gaps ("gaps and islands" with window functions) for events without one; a late event can extend or join sessions;
 - built by a worker job **incrementally from a watermark**: safe to crash, safe to run twice, and it can't skip a batch that commits late (an ingest transaction is limited to 20 s by PostgreSQL itself);
@@ -145,7 +152,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-262 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+320 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
 
 **Measure ingestion** (the API running; see the script's docstring for the rate limit):
 
@@ -159,9 +166,15 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/python -m scripts.measure_derive
 ```
 
+**Measure rollups against raw events on 10M events** (the TEST database and Redis db 10; ~6 GB of disk, ~10 minutes):
+
+```bash
+.venv/bin/python -m scripts.measure_rollups
+```
+
 ---
 
-## API (Phases 1–3)
+## API (Phases 1–4)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -189,8 +202,12 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `GET /projects/{id}/people/{personId}` | member | user id, installs, `mergedIds` (a merged-away id answers with the person it went into) |
 | `GET /projects/{id}/people/{personId}/events` | member | the person's timeline from every install, newest first, with each event's context |
 | `GET /projects/{id}/people/{personId}/sessions` | member | their sessions, newest first: `source` SDK / INFERRED, `durationSeconds`, `eventCount` |
+| `GET /projects/{id}/insights/events` | member | Phase 4: `?event=&from=&to=&interval=hour\|day\|week\|month&breakdown=`: zero-filled buckets (`label` local, `start` UTC) with events and unique people, totals, `segments` (top 10 + `$other`), `rolledUpTo` |
+| `GET /projects/{id}/insights/active-users` | member | DAU / WAU / MAU per day; `?mode=exact` (people, rollups, ≤ 92 days) or `approx` (distinct ids, live, last 32 days; **503 LIVE_COUNTS_UNAVAILABLE** without Redis) |
+| `GET /projects/{id}/insights/overview` | member | today against yesterday (events, people), live people today, the top 5 events today |
+| `GET /projects/{id}/insights/event-names` | member | the last 30 days' event names, most frequent first |
 
-A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action. Pages: pass `nextCursor` back as `?cursor=`; a cursor that isn't ours is a **422**.
+A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action. Pages: pass `nextCursor` back as `?cursor=`; a cursor that isn't ours is a **422**. Insights ranges are whole local days (`?from=2026-11-06&to=2026-12-05`, both included); a backwards or too long range is **422 INVALID_RANGE**.
 
 **SDK** (`/v1`, write key):
 
@@ -220,7 +237,8 @@ app/
     routes/
       auth.py  me.py         dashboard accounts
       projects.py            projects, write keys, members
-      people.py              NEW: people, their timelines and sessions
+      people.py              people, their timelines and sessions
+      insights.py            NEW: charts: events over time, breakdowns, active users, overview
       sdk.py                 GET /v1/config, POST /v1/batch
       health.py              /health, /ready
   core/
@@ -231,7 +249,7 @@ app/
     token_bucket.py          the per-key token bucket (a Lua script in Redis), fail open
     redis_client.py          one Redis client per process, short timeouts
     http_cache.py            ETag from content, If-None-Match, 304
-    cursors.py               NEW: opaque keyset-pagination cursors
+    cursors.py               opaque keyset-pagination cursors
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
     rate_limit.py            login / register limits (a table, fixed windows)
     exceptions.py            the error types and the one error shape
@@ -240,13 +258,15 @@ app/
   domain/
     sdk_config.py            the default SDK settings (pure, no database)
     events.py                the rules for one event + clock-skew correction (pure)
-    identity.py              NEW: the identity rules: who is the same person (pure)
-    sessions.py              NEW: the 30-minute gap rule, the tests' reference (pure)
-  jobs/                      the arq worker and its three cron jobs
+    identity.py              the identity rules: who is the same person (pure)
+    sessions.py              the 30-minute gap rule, the tests' reference (pure)
+  jobs/                      the arq worker and its four cron jobs
   models/                    users, refresh_tokens, rate_limit_counters,
                              projects, project_members, write_keys,
                              events (partitioned by day), event_contexts, ingest_stats,
-                             people, identities, sessions, worker_watermarks (Phase 3)
+                             people, identities, sessions, worker_watermarks (Phase 3),
+                             rollup_hourly, rollup_daily_people, rollup_daily_event_people,
+                             rollup_rebuilds (Phase 4)
   schemas/                   request / response shapes (camelCase JSON)
   services/
     project_access.py        THE access check: 404 strangers, 403 low role, lock option
@@ -257,13 +277,17 @@ app/
     ingest_service.py        a batch from JSON to rows: dedupe, contexts, the missing-partition retry
     partitions.py            daily partitions, CREATE + ATTACH under an advisory lock
     ingest_stats.py          per-minute counters, Redis -> PostgreSQL
-    derive_service.py        NEW: the worker job: events -> people, installs, sessions (watermark, chunks)
-    people_service.py        NEW: reading people, timelines and sessions
-alembic/versions/            three migrations
+    derive_service.py        the worker job: events -> people, installs, sessions (watermark, chunks)
+    people_service.py        reading people, timelines and sessions
+    rollup_service.py        NEW: the worker job: events -> rollups (one SQL statement per window)
+    insights_service.py      NEW: the charts' queries (rollups; raw events only for breakdowns)
+    live_uniques.py          NEW: HyperLogLog in Redis: PFADD at ingest, PFCOUNT for live uniques
+alembic/versions/            four migrations
 scripts/seed_demo_data.py    the demo accounts, project, key (and partitions)
 scripts/measure_ingest.py    events per second for 1, 20 and 100 events per request
-scripts/measure_derive.py    NEW: the people-and-sessions job on a hard mix (test database)
-tests/                       262 tests (conftest.py explains the fixtures)
+scripts/measure_derive.py    the people-and-sessions job on a hard mix (test database)
+scripts/measure_rollups.py   NEW: raw events vs rollups on 10M events, HyperLogLog's error
+tests/                       320 tests (conftest.py explains the fixtures)
 tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send
 ```
 
@@ -323,6 +347,8 @@ SDK:  POST /v1/batch          Content-Encoding: gzip     Authorization: Bearer t
         (no partition for a day? roll back, create it, run d + e once more)
      f. COMMIT                                                            (now a 200 is true)
      g. Redis: HINCRBY tl:ingest:<project>:<minute> accepted 18 …         (best effort)
+     h. Redis: PFADD tl:hll:<project>:<local day> "a:install-1" "u:42" …   (Phase 4: live uniques,
+        the ACCEPTED events only, best effort)
 6. 200 {"accepted": 18, "duplicates": 1, "rejected": 1, "results": [ one per event, in order ]}
 ```
 
@@ -360,6 +386,48 @@ Every minute at :40 (`derive_people_and_sessions`), chunk by chunk until caught 
 A crash anywhere before 6 rolls back everything, including the watermark: the next run reads the same events again.
 
 Measured (`scripts/measure_derive.py`): ~21,000 events/s on 100,000 events from 10,000 installs (logins, merges, half without session ids); ~117,000 events/s on the Benchmark project's 50 installs. Before the plan fix in step 2 it was 8,500: see "Design Decisions (Phase 3)".
+
+---
+
+## One Run of the Worker: Rollups
+
+Every minute at :50 (`build_rollups`), ten seconds after the people job, window by window until caught up:
+
+```text
+1. BEGIN; pg_try_advisory_xact_lock(7303)      another worker has it? skip this run
+2. SET LOCAL plan_cache_mode = force_custom_plan
+3. rollup_rebuilds                             a project whose time zone changed: delete its
+                                                rollups, count it again up to the watermark
+4. ONE statement for the window                 events received after the watermark, up to
+   WITH new AS (events + person + local time)   60 minutes later, NEVER past the people job's
+        hourly AS (INSERT … ON CONFLICT + n)    watermark; an empty window jumps to the next event
+        daily_people AS (INSERT … + n)
+        event_people AS (INSERT … DO NOTHING)
+5. watermark = the window's end; COMMIT
+```
+
+Measured on 10M events (`scripts/measure_rollups.py`; details in [docs/PHASE_4_SUMMARY.md](docs/PHASE_4_SUMMARY.md)):
+
+| 30-day question | Raw events | Rollups |
+| --- | --- | --- |
+| Events per day | 3,085 ms | 1.9 ms |
+| One event per day | 287 ms | 0.2 ms |
+| Unique people per day + total | 5,689 ms | 783 ms |
+| DAU / WAU / MAU (vs COUNT(DISTINCT) per window) | 16 s | 1.5 s |
+
+Built from scratch at ~23,000 events/s. HyperLogLog's daily error averaged 0.6 % (worst 0.9 %) in 14 KB a day.
+
+---
+
+## Design Decisions (Phase 4)
+
+- **Rollups, not a column store.** Three small PostgreSQL tables answer the dashboard's questions. ClickHouse or TimescaleDB would do it for us; doing it by hand is the lesson, and the measurements say when it stops being enough.
+- **Additive only.** Every rollup is a `+ n` or an "insert if missing", so late events add to their old buckets and nothing is recomputed. Unique people per hour was left out on purpose: it would be nearly as big as the events.
+- **Local time in the rollups.** Buckets are the project's wall-clock hours and days. Correct for every time zone (Kolkata's half hour included), at the price of a rebuild when the zone changes.
+- **Follow the people job.** The rollup watermark never passes Phase 3's, so every rolled-up event has its person. Merges after the fact are resolved when reading (`COALESCE(merged_into_id, person_id)`), one join because merges are one step deep.
+- **Breakdowns from raw events, limited to what's rolled up.** Values can't be pre-counted; reading one event name over the range is fast enough with the `(project_id, name, ts)` index and partition pruning, and the `received_at` limit makes the segments add up to the chart.
+- **Exact and approximate, both labelled.** Reports use exact people from the rollups (`rolledUpTo` says how fresh). The live tile uses HyperLogLog distinct ids from ingest. Approximate counts never pretend to be people.
+- **Redis is optional for the approximate counts only.** Ingest never fails because of it (the PFADD is after the commit, errors logged); `mode=approx` answers 503 with a clear code, and the overview shows `null`.
 
 ---
 
@@ -434,3 +502,11 @@ Measured (`scripts/measure_derive.py`): ~21,000 events/s on 100,000 events from 
 13. Set `DERIVE_LAG_SECONDS=30` in `.env` and start the API. Why does it refuse, and what could go wrong if it didn't?
 14. Remove the `SET LOCAL plan_cache_mode` line from `derive_service.py` and run `python -m scripts.measure_derive`. Compare the events per second. Then put it back.
 15. In `test_derive.py`, the random-stream test runs 12 seeds. Change the DELETE's `- CAST(:gap AS interval)` to nothing, run it, and read one failure: which session went wrong, and why?
+
+**Phase 4:**
+
+16. In Swagger, change the demo project's time zone to `Asia/Kolkata`, wait a minute for the worker, and call `insights/events?interval=hour` for today. Which hour labels changed, and why are they now on :00 again?
+17. Call `insights/active-users?mode=exact` and `?mode=approx` for the same days. Where do they differ, and which one counts a person who logged in today twice?
+18. In `rollup_service.py`, change `rollup_hourly.events + excluded.events` to `excluded.events` and run `tests/test_rollups.py`. Which tests fail, and what would a real dashboard have shown?
+19. On paper: a person active on Dec 1, Dec 3 and Dec 20. Write the +1 / −1 rows of the sweep for WAU, then the running sum from Dec 1 to Dec 28.
+20. `EXPLAIN ANALYZE` the breakdown query for 7 days and for 30 days (`scripts/measure_rollups.py` prints both). How many partitions does each read?

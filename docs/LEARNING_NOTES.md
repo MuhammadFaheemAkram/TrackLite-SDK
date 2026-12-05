@@ -128,3 +128,44 @@ Two indexes for the timeline cost ingestion about 2–8 % (two more index entrie
 
 ### Keyset pages across partitions
 `(ts, id) < (cursor_ts, cursor_id)` with `ORDER BY ts DESC, id DESC`: no OFFSET, no repeats, and `id` breaks ties between events of one batch. The cursor's day also goes in as `event_date <= …`, so PostgreSQL skips later partitions without opening them.
+
+## Phase 4: Rollups and Insights
+
+### Pre-count what people ask, not what you store
+A dashboard asks the same few questions all day: events per hour, unique people per day, active users. Each answer over raw events reads every event of the range. A rollup table keeps the answer's pieces (one row per hour per event name, one per person per day), so a 30-day chart reads hundreds of rows instead of millions. The raw events stay the source of truth; the rollups can always be rebuilt from them.
+
+### Counts add up, uniques don't
+37 purchases at 14:00 and 12 at 15:00 are 49 purchases: an hour table answers days, weeks and months by summing. 30 buyers at 14:00 and 20 at 15:00 could be anything from 30 to 50 people. So unique people keep one row per person per day, and a week is `COUNT(DISTINCT person)` over 7 days of rows, never a sum of 7 daily counts.
+
+### Additive rollups make late events easy
+Every rollup here is a SUM (`+ n` on conflict) or a SET (insert the row if it's missing). Both give the same result whatever order the events arrive in. So a phone offline since Monday that comes back on Thursday just adds to Monday's buckets. Nothing is re-opened or recomputed. (Phase 3's sessions were the opposite case: an island can't be patched.)
+
+### A downstream job follows the upstream watermark
+The rollups need each event's person, which the people job decides. So the rollup job never reads past the people job's watermark. Two watermarks, one chasing the other, both committed with their own work.
+
+### One scan, several tables: data-modifying CTEs
+`WITH new AS (SELECT …), a AS (INSERT … SELECT FROM new), b AS (INSERT … SELECT FROM new) SELECT …` reads the window's events once and writes three tables in ONE statement. PostgreSQL runs each data-modifying CTE exactly once, even if the final SELECT doesn't mention it.
+
+### Local days are a storage decision
+"Today" in Karachi starts at 19:00 UTC; in Kolkata at 18:30 UTC. UTC hours can't be summed into Kolkata days. So the rollups store the project's wall-clock hour and day (`ts AT TIME ZONE p.time_zone`, a TIMESTAMP without a zone). The price: changing a project's time zone means counting it again (a rebuild request, served by the worker in one transaction).
+
+### GROUP BY ROLLUP: per-bucket and total in one query
+`GROUP BY ROLLUP (bucket)` adds one extra row with `bucket = NULL`: the same aggregate over everything. For COUNT(DISTINCT) that's exactly what's needed, because the total can't be computed from the buckets.
+
+### Sliding windows without COUNT(DISTINCT) per window
+DAU/WAU/MAU the obvious way joins every day to its 30 days before and counts distinct people: every person-day is read 30 times. The sweep instead gives each person-day a +1 where its window starts and a −1 where it ends (or where that person's next active day takes over). A running `sum() OVER (ORDER BY day)` of the changes is then the number of people inside each window. Every row is read once, and it's tested against the obvious way.
+
+### HyperLogLog: count distinct without remembering
+Hash each id; the longest run of leading zero bits says roughly how many different ids were hashed (a run of 20 needs about a million). Redis keeps 16,384 such maximums in 12 KB (less while small), with ~0.8 % standard error. Two sketches merge by taking the larger register of each pair, so `PFCOUNT` of 7 day keys is the week's distinct ids, with no double counting. What it can't do: list the ids, remove one, or know that two ids are the same person.
+
+### Exact and approximate answer different questions
+The exact count is of PEOPLE (installs merged on login), a few minutes behind, for any day. The approximate one is of distinct IDS, live, for the last month. Someone who logs in today counts twice in the live number (their install and their user id). Each is right for its use: the live tile on the dashboard, the report that people compare month to month.
+
+### A breakdown must count what the chart counts
+"Purchases by plan" reads raw events, because a property's values can't be known in advance. If it read every event while the chart reads the rollups, the segments would add up to more than the bar (the last 2 minutes of events). So the breakdown is limited to `received_at <= the rollups' watermark`, and a test checks that the segments add up to the total.
+
+### Rollups don't help every question equally
+On 10M events, counts got 1,600× faster and unique people only 4–7×. A count collapses into one row per hour; "who" can only collapse into one row per person per day. Before adding a rollup, compare its size with the events it replaces: `rollup_daily_event_people` is 1.6× fewer rows and 23 % of the events' disk, worth it for a 4–6× faster chart, but only just.
+
+### Try the obvious speed-ups, then keep what the numbers keep
+For the slow people query I tried a hash DISTINCT (slower), joining only merged people (no change) and more `work_mem` (17 %). None went in. For DAU/WAU/MAU, counting starts and ends per day instead of a UNION ALL of change rows saved 20 %, with the same answers, so that one went in. Every variant was checked to give identical results before its time counted.

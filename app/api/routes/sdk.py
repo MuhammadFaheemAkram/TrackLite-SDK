@@ -110,4 +110,4 @@ async def send_batch(batch: BatchRequest, write_key: WriteKeyAuth, service: Inge
         if not decision.allowed:
             raise RateLimitedError("Too many events for this write key. Retry later.", decision.retry_after_seconds)
 
-    return await service.ingest(write_key.project_id, batch)
+    return await service.ingest(write_key.project_id, batch, write_key.time_zone)

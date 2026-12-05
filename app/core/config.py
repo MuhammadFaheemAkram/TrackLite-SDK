@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.3.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.4.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -139,6 +139,21 @@ class Settings(BaseSettings):
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"
     log_json: bool = False
+
+    # --- Rollups and insights (Phase 4, app/services/rollup_service.py) -----
+    # One rollup step aggregates the events received within this much time
+    # (in SQL: one GROUP BY per step, no event passes through Python).
+    rollup_window_minutes: int = Field(default=60, ge=1)
+    # Steps with events per job run (the job runs every minute).
+    rollup_max_windows_per_run: int = Field(default=100, ge=1)
+    # Live approximate uniques (HyperLogLog in Redis): kept this many days
+    # (12 KB per project per day). A month's approximate count needs the
+    # 30 days before it, so 62 days answer for the last 32.
+    live_uniques_days: int = Field(default=62, ge=31, le=400)
+    # The longest range an insights query may ask for, per interval.
+    insights_max_hour_days: int = Field(default=31, ge=1)
+    insights_max_days: int = Field(default=400, ge=1)
+    insights_max_active_days: int = Field(default=92, ge=1)
 
     @model_validator(mode="after")
     def lag_covers_ingest(self) -> "Settings":

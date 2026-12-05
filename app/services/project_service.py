@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import Project, ProjectMember, ProjectRole, User
 from app.schemas import ProjectCreate, ProjectCreated, ProjectResponse, ProjectUpdate
 from app.services.project_access import ProjectAccess
+from app.services.rollup_service import request_rebuild
 from app.services.write_key_service import add_write_key
 
 FIRST_KEY_NAME = "Default"
@@ -73,9 +74,11 @@ class ProjectService:
         project = access.project
         if data.name is not None:
             project.name = data.name
-        if data.time_zone is not None:
-            # From Phase 4 the daily rollups are cut at midnight in this zone,
-            # so changing it will mean rebuilding them (noted for Phase 4).
+        if data.time_zone is not None and data.time_zone != project.time_zone:
+            # The rollups are cut at midnight in this zone (Phase 4): the
+            # worker counts the project again, in one transaction, within a
+            # minute. Until then the charts show the old zone's days.
             project.time_zone = data.time_zone
+            await request_rebuild(self.db, project.id)
         await self.db.commit()
         return as_response(project, access.role)
