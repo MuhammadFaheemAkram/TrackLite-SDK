@@ -13,13 +13,21 @@
 
 **Status:**
 - Plan **approved on 2026-12-05** with every recommended decision (the list at the end of this file).
-- **Phase 1 built** (2026-12-05), waiting for review:
+- **Phase 1 committed** (`c12326d`, 2026-12-05):
   - dashboard accounts; projects with a reporting time zone; members OWNER / VIEWER with the last-owner rule;
   - write keys: SHA-256 hashes, shown once, two active for rotation, revoke; a 60 s per-process cache and an hourly `last_used_at`;
   - one access check (404 strangers, 403 low role, a lock for changes); race tests with a barrier that fail without the lock;
   - `GET /v1/config` with write-key auth, a content ETag and 304s; the demo project with the key from `.env`.
 
   55 tests. See [PHASE_1_SUMMARY.md](PHASE_1_SUMMARY.md).
+- **Phase 2 built** (2026-12-05), waiting for review:
+  - `POST /v1/batch`: gzip, a 512 KB limit (zip bombs included), up to 100 events, one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code);
+  - clock-skew correction with `sentAt`; the 31-days / 1-day rules on the corrected time;
+  - `events` partitioned by day (the CORRECTED day, see the change below), partitions kept ready by the API, the worker and the ingest service; dedupe by id across neighbour days and racing copies;
+  - `event_contexts`; a Redis token bucket per write key (fail open); per-minute counters copied to `ingest_stats` by the arq worker;
+  - contract fixtures + [SDK_CONTRACT.md](SDK_CONTRACT.md); first numbers: ~850 events/s at 1 per request, ~8,500 at 100 (one process).
+
+  188 tests. See [PHASE_2_SUMMARY.md](PHASE_2_SUMMARY.md).
 
 ---
 
@@ -93,8 +101,10 @@ Fake-era shortcuts the backend must replace:
   - up to **100 events** and **512 KB** after decompression; `Content-Encoding: gzip` accepted (with a cap on the decompressed size, so a "zip bomb" can't eat memory);
   - per event: `id` (UUID), `name` (1–100 chars, `[A-Za-z0-9_ .:$-]`), `timestamp` (ISO-8601), `anonymousId`, `userId?`, `sessionId?`, `properties` (≤ 50 keys, values are strings / numbers / booleans / null, ≤ 1 KB each), and a `context` per batch (SDK name + version, OS, OS version, app version, device model, locale, time zone);
   - the answer is **200 with one result per event**: `ACCEPTED`, `DUPLICATE` (treat as sent) or `REJECTED` + a code (`INVALID_NAME`, `TOO_OLD`, …). `REJECTED` is final: the SDK drops it instead of retrying it forever;
-  - whole-request errors: 400 (not JSON), 401 (bad key: the SDK stops and logs a clear message), 413 (too big: the SDK splits the batch), 429 / 503 with `Retry-After` (the SDK waits at least that long).
-- **De-duplication** by `(project, event id)`. The events table is partitioned by day, and Postgres needs the partition key inside a unique key. So the day comes from the event's **original client timestamp** (it is identical on every retry), not from the corrected time. The README explains why.
+  - whole-request errors: 422 (not JSON, or a wrong envelope: an SDK bug), 401 (bad key: the SDK stops and logs a clear message), 413 (too big: the SDK splits the batch), 429 / 503 with `Retry-After` (the SDK waits at least that long).
+- **De-duplication** by `(project, event id)`. The events table is partitioned by day, and Postgres needs the partition key inside a unique key.
+  - *Planned:* the day of the event's original client timestamp (identical on every retry).
+  - **Changed in Phase 2:** the day of the CORRECTED time. A phone whose clock says 2015 would otherwise need a 2015 partition, and wrong clocks are exactly what the correction exists for. A retry can then land on a neighbouring day (a different skew near midnight), so ingestion also looks for the id on the day before and after. Only a retry whose correction moved by more than a day would be stored twice (documented in `app/services/ingest_service.py`).
 - **Clock skew:** `corrected = receivedAt − (sentAt − timestamp)`. Events older than **31 days** or more than **1 day in the future** (after correction) are rejected (`TOO_OLD` / `IN_FUTURE`).
 - **The API answers only after Postgres has the events.** A 200 means "safe on the server". (Phase 8 measures the alternative: answer after a Redis Stream write, then a worker inserts. Faster, but a Redis crash could lose acknowledged events.)
 - **No IP addresses are stored.** We keep only what the SDK sends. Country/city from IP is out of scope.

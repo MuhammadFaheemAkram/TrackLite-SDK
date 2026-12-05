@@ -21,10 +21,13 @@ from fastapi import FastAPI
 from app.api.router import dashboard_router, sdk_router
 from app.api.routes import health
 from app.core.config import settings
-from app.core.database import engine
+from app.core import clock
+from app.core.database import SessionLocal, engine
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
+from app.core.redis_client import close_redis
+from app.services.partitions import ensure_partitions
 
 # Configure logging FIRST, so everything below can log.
 setup_logging(settings.log_level, settings.log_json)
@@ -34,7 +37,21 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(api: FastAPI) -> AsyncIterator[None]:
     """Startup before `yield`, shutdown after it."""
+    # Phase 2: the daily partitions of `events` must exist before the first
+    # batch arrives (app/services/partitions.py). The worker keeps them
+    # ready too; doing it here means a fresh install works without it. A
+    # failure is logged, not fatal: the ingest service creates a missing
+    # partition itself.
+    try:
+        async with SessionLocal() as session:
+            await ensure_partitions(session, clock.utc_now().date())
+            await session.commit()
+    except Exception:
+        logger.exception("Could not prepare the events partitions at startup")
+
     yield  # the app serves requests while we're paused here
+
+    await close_redis()
     await engine.dispose()
 
 
@@ -46,8 +63,8 @@ app = FastAPI(
         "Async FastAPI + PostgreSQL backend for the TrackLite analytics SDK (Android and iOS). "
         "Two APIs: the **dashboard API** under `/api/v1` (people log in, manage projects, members "
         "and write keys; later phases add insights, funnels and retention) and the **SDK API** "
-        "under `/v1` (apps authenticate with a project write key; `GET /v1/config` now, "
-        "`POST /v1/batch` from Phase 2)."
+        "under `/v1` (apps authenticate with a project write key: `GET /v1/config` and "
+        "`POST /v1/batch`, up to 100 events per request with one result per event)."
     ),
 )
 

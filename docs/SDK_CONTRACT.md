@@ -1,0 +1,148 @@
+# The SDK Contract (`/v1`)
+
+What the TrackLite SDKs (Android and iOS) send, what they get back, and what they must do with each answer. The server side is tested against the exact files in `tests/fixtures/contract/` (`tests/test_sdk_contract.py`); Android 7A and iOS 7A copy those files into their own tests, so both ends check the same bytes.
+
+**Rules that never change inside `/v1`:**
+- The server may ADD fields to answers. SDKs must ignore fields they don't know.
+- The server never renames or removes a field, and never changes what one means. That would be `/v2`.
+- The server ignores fields it doesn't know in requests, so a newer SDK still works against an older server.
+
+---
+
+## Authentication
+
+Every request: `Authorization: Bearer tl_live_…` (the project's write key, from the app's config).
+
+A **401 `INVALID_WRITE_KEY`** is final: the key is wrong or revoked. The SDK stops sending, keeps its queue, and logs one clear message for the developer. Retrying won't help.
+
+---
+
+## `GET /v1/config`
+
+The settings the server wants this project's SDKs to use (Phase 7 makes them editable).
+
+```json
+{"enabled": true, "batchSize": 20, "flushIntervalSeconds": 900, "samplingRate": 1.0,
+ "blockedEvents": [], "sessionTimeoutSeconds": 1800}
+```
+
+- Store the `ETag` and send it back as `If-None-Match`. **304** = nothing changed (no body).
+- `Cache-Control: private, max-age=300`: don't ask again within 5 minutes.
+- No network or an error: keep using the last stored config (or the defaults).
+
+---
+
+## `POST /v1/batch`
+
+### The request
+
+```json
+{
+  "sentAt": "2026-12-05T12:00:29.512Z",
+  "context": {
+    "sdkName": "tracklite-android", "sdkVersion": "1.0.0",
+    "appVersion": "1.0", "appBuild": "1",
+    "os": "Android", "osVersion": "15",
+    "deviceModel": "Pixel 9", "deviceManufacturer": "Google",
+    "locale": "en-US", "timeZone": "Asia/Karachi"
+  },
+  "events": [
+    {
+      "id": "5b0f8a52-7c1e-4b9a-8f3d-2a6c1e9b7d40",
+      "name": "purchase_completed",
+      "timestamp": "2026-12-05T12:00:27.981Z",
+      "anonymousId": "e3a1c6f0-9d2b-4f57-a8c4-61b0d7e2f913",
+      "userId": "user-42",
+      "sessionId": "c8d2f1a4-3b6e-4e09-9a75-0f4e2d1c8b36",
+      "properties": {"plan": "pro", "price": "9.99"}
+    }
+  ]
+}
+```
+
+**Headers:** `Content-Type: application/json`. Gzip is recommended: `Content-Encoding: gzip` (a batch of 100 events shrinks about 10×).
+
+**The envelope:**
+
+| Field | Rule |
+| --- | --- |
+| `sentAt` | **Required.** The phone's clock when the request is SENT (set it again on every retry). ISO-8601 with an offset. Never a number. |
+| `context.sdkName`, `context.sdkVersion` | **Required**, 1–50 / 1–30 characters. |
+| `context.*` (the rest) | Optional: `appVersion`, `appBuild`, `os`, `osVersion`, `deviceModel`, `deviceManufacturer`, `locale`, `timeZone`. |
+| `events` | A list, at most **100** events. An empty list is allowed (a no-op). |
+
+**Each event:**
+
+| Field | Rule | Rejection code |
+| --- | --- | --- |
+| `id` | **Required.** A UUID made by the SDK when the event is tracked, stored with it, and sent unchanged on every retry. Upper or lower case (the same event either way). | `INVALID_ID` |
+| `name` | **Required.** 1–100 characters: letters, digits, space, `_ . : $ -`; starts with a letter, digit, `_` or `$`. | `INVALID_NAME` |
+| `timestamp` | **Required.** When it happened, by the phone's clock. ISO-8601 with an offset (`…Z` or `…+05:00`), milliseconds welcome. Not epoch milliseconds. | `INVALID_TIMESTAMP` |
+| `anonymousId` | The install's id (made once, kept until uninstall). 1–200 characters. | `INVALID_EVENT` |
+| `userId` | The app's own user id, after `setUserId()`. 1–200 characters. | `INVALID_EVENT` |
+| (both missing) | At least one of `anonymousId` / `userId`. | `MISSING_IDENTITY` |
+| `sessionId` | Optional, 1–100 characters. | `INVALID_EVENT` |
+| `properties` | Optional, flat: at most 50 keys (1–100 characters); values text (≤ 1024 characters), number (integers within ±2^53, finite), `true`/`false` or `null`. No objects or lists. | `INVALID_PROPERTIES` |
+| (not an object) | | `INVALID_EVENT` |
+
+No text may contain the NUL character (`\u0000`) or half of a UTF-16 surrogate pair.
+
+### Time: clock skew and the limits
+
+The server corrects the phone's clock: `ts = timestamp + (server's receive time − sentAt)`. A phone 2 hours slow gets its events placed correctly. After correction:
+- older than **31 days** → `TOO_OLD`;
+- more than **24 hours** in the future → `IN_FUTURE`.
+
+So a phone that was offline for 3 weeks still delivers everything. One offline for 2 months loses what's older than 31 days.
+
+### The answer: 200 with one result per event
+
+```json
+{
+  "accepted": 2, "duplicates": 1, "rejected": 1,
+  "results": [
+    {"id": "5b0f8a52-…", "status": "ACCEPTED"},
+    {"id": "9e4c2d71-…", "status": "DUPLICATE"},
+    {"id": "1f7a3e90-…", "status": "REJECTED", "code": "INVALID_NAME", "message": "name must be …"},
+    {"id": "4d8e1f20-…", "status": "ACCEPTED"}
+  ]
+}
+```
+
+`results[i]` is the answer for `events[i]` (same order). `id` echoes what was sent; it is left out when the event had no usable id. `code` and `message` appear only on `REJECTED`.
+
+| Status | What the SDK does |
+| --- | --- |
+| `ACCEPTED` | Stored. Delete it from the local queue. |
+| `DUPLICATE` | An earlier attempt already stored it (the answer was lost). **Treat it exactly like `ACCEPTED`.** |
+| `REJECTED` | Refused for good. Delete it from the queue (debug-log the `code`). Sending it again gives the same answer. |
+
+A 200 means the accepted events are **committed in PostgreSQL**. Nothing that was accepted can be lost afterwards.
+
+### Errors for the whole request
+
+| Status | Code | What the SDK does |
+| --- | --- | --- |
+| 401 | `INVALID_WRITE_KEY` | Stop. Keep the queue. Log it for the developer. |
+| 413 | `TOO_MANY_EVENTS`, `PAYLOAD_TOO_LARGE` | Split the batch (e.g. in half) and send the parts. Don't drop events. |
+| 415 | `UNSUPPORTED_ENCODING` | A bug: only `gzip` or no encoding. |
+| 400 | `INVALID_GZIP` | Corrupted upload: retry once; if it repeats, it's a bug. |
+| 422 | `VALIDATION_ERROR` | The envelope is wrong (an SDK bug: no `sentAt`, a number instead of a date, no `sdkName`). Log it; retrying the same bytes won't help. |
+| 429 | `RATE_LIMITED` | Wait at least `Retry-After` seconds, then send the SAME batch. |
+| 503 | `SERVER_BUSY` | Same as 429. |
+| 5xx, network error, timeout | | Retry the SAME batch later with backoff (the SDKs' existing 1, 2, 4, 8 … minutes). The event ids make the retry safe. |
+
+### The rate limit
+
+Per write key: a token bucket of **10,000 events**, refilled at **2,000 events per second**. One event costs one token. A phone sending its backlog after days offline fits easily; only a runaway loop (or many installs flushing at the same second) hits it.
+
+---
+
+## What changes in the SDKs (7A / 7B)
+
+The SDKs' public API stays the same (`track(name, Map<String, String>)`). The internal changes:
+- `FakeAnalyticsApi` / `FakeAnalyticsService` → a real client (`HttpURLConnection` / `URLSession`), gzip, the write key from the config.
+- Every event gets an `anonymousId` (made once per install) and a `sessionId`.
+- Timestamps go out as ISO-8601 strings (iOS: not `JSONEncoder`'s default seconds-since-2001; Android: not epoch milliseconds).
+- `sentAt` is set on every attempt, not when the batch was built.
+- The per-event results drive the queue: `ACCEPTED` / `DUPLICATE` / `REJECTED` all leave it; whole-request errors follow the table above.

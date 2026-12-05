@@ -1,0 +1,11 @@
+{
+  "accepted": 2,
+  "duplicates": 1,
+  "rejected": 1,
+  "results": [
+    {"id": "5b0f8a52-7c1e-4b9a-8f3d-2a6c1e9b7d40", "status": "ACCEPTED"},
+    {"id": "9e4c2d71-0a5f-4c8b-b316-7d2e9f1a6c05", "status": "DUPLICATE"},
+    {"id": "1f7a3e90-6b2c-4d15-8e4a-9c0b5d3f2e71", "status": "REJECTED", "code": "INVALID_NAME", "message": "name must be 1 to 100 letters, digits, spaces or _ . : $ -, starting with a letter, digit, _ or $"},
+    {"id": "4d8e1f20-3a6b-4c7d-9e0f-1a2b3c4d5e6f", "status": "ACCEPTED"}
+  ]
+}

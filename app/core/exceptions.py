@@ -22,6 +22,8 @@ The codes:
     KEY_LIMIT (409)  ALREADY_MEMBER (409)  LAST_OWNER (422)  USER_NOT_FOUND (422)
     PRECONDITION_FAILED (412)  PRECONDITION_REQUIRED (428)   (If-Match, used from Phase 6)
     RATE_LIMITED (429, with Retry-After)  SERVER_BUSY (503)  INTERNAL_ERROR (500)
+    Phase 2, POST /v1/batch: PAYLOAD_TOO_LARGE (413)  TOO_MANY_EVENTS (413)
+    UNSUPPORTED_ENCODING (415)  INVALID_GZIP (400)
 
 WHY SPECIFIC CODES? The phone shouldn't parse English text to know which
 field to mark red. `code` is the contract; `detail` is for people.
@@ -177,6 +179,36 @@ class RateLimitedError(AppError):
     def __init__(self, message: str, retry_after_seconds: int):
         super().__init__(message)
         self.headers = {"Retry-After": str(retry_after_seconds)}
+
+
+class PayloadTooLargeError(AppError):
+    """
+    413: the body (after gzip is undone) is bigger than the limit. Not worth
+    retrying as it is: the SDK should send fewer events per request.
+    """
+
+    status_code = status.HTTP_413_CONTENT_TOO_LARGE
+    code = "PAYLOAD_TOO_LARGE"
+
+
+class TooManyEventsError(PayloadTooLargeError):
+    """413 TOO_MANY_EVENTS: more events in one batch than the server takes (100)."""
+
+    code = "TOO_MANY_EVENTS"
+
+
+class UnsupportedEncodingError(AppError):
+    """415: a Content-Encoding the server can't undo (only gzip, or none)."""
+
+    status_code = status.HTTP_415_UNSUPPORTED_MEDIA_TYPE
+    code = "UNSUPPORTED_ENCODING"
+
+
+class InvalidGzipError(AppError):
+    """400 INVALID_GZIP: Content-Encoding says gzip, but the bytes aren't (or are cut short)."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = "INVALID_GZIP"
 
 
 # Codes for errors raised by FastAPI / Starlette themselves (unknown URL, wrong method).

@@ -37,6 +37,7 @@ from app.core.write_keys import WriteKeyIdentity, authenticate_write_key
 from app.models import User
 from app.repositories import UserRepository
 from app.services import AuthService, MeService, MemberService, ProjectService, WriteKeyService
+from app.services.ingest_service import IngestService
 from app.services.auth_service import refuse_disabled
 
 # "An AsyncSession, created by get_db()".
@@ -123,7 +124,12 @@ async def get_member_service(db: DbSession, user: CurrentUser) -> MemberService:
     return MemberService(db, user)
 
 
+async def get_ingest_service(db: DbSession) -> IngestService:
+    return IngestService(db)
+
+
 AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
+IngestServiceDep = Annotated[IngestService, Depends(get_ingest_service)]
 MeServiceDep = Annotated[MeService, Depends(get_me_service)]
 ProjectServiceDep = Annotated[ProjectService, Depends(get_project_service)]
 WriteKeyServiceDep = Annotated[WriteKeyService, Depends(get_write_key_service)]

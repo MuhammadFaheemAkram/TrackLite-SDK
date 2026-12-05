@@ -2,7 +2,7 @@
 The SDK API (under /v1, NOT /api/v1): what apps with the TrackLite SDK call.
 
     GET  /v1/config     the SDK's server-side settings (ETag / 304)   Phase 1
-    POST /v1/batch      send events                                   Phase 2
+    POST /v1/batch      send events (gzip, per-event results)         Phase 2
 
 Authenticated by the project's WRITE KEY (Authorization: Bearer tl_live_…),
 never by a person's login (app/api/deps.py, get_write_key).
@@ -19,14 +19,21 @@ changed, so:
 
 from fastapi import APIRouter, Request, Response
 
-from app.api.deps import WriteKeyAuth
+from app.api.deps import IngestServiceDep, WriteKeyAuth
 from app.api.openapi_errors import errors
 from app.core.config import settings
+from app.core.exceptions import RateLimitedError, TooManyEventsError
 from app.core.http_cache import content_etag, if_none_match_matches, not_modified
+from app.core.request_body import LimitedBodyRoute
+from app.core.token_bucket import take_tokens
 from app.domain.sdk_config import default_sdk_config
-from app.schemas import SdkConfigResponse
+from app.schemas import BatchRequest, BatchResponse, SdkConfigResponse
 
 router = APIRouter(tags=["SDK"])
+
+# POST /v1/batch reads its body through LimitedBodyRoute: a size limit,
+# and gzip (app/core/request_body.py).
+batch_router = APIRouter(tags=["SDK"], route_class=LimitedBodyRoute)
 
 
 @router.get(
@@ -54,3 +61,53 @@ async def read_sdk_config(request: Request, response: Response, write_key: Write
         return not_modified(headers)
     response.headers.update(headers)
     return config
+
+
+@batch_router.post(
+    "/batch",
+    response_model=BatchResponse,
+    # Results of accepted events carry no code / message: leave them out
+    # (100 results x 2 nulls is noise on a phone's data plan).
+    response_model_exclude_none=True,
+    responses={
+        **errors(400, 401, 413, 415, 422, 429),
+        503: {"description": "Overloaded (`SERVER_BUSY`): wait `Retry-After` seconds, then send the same batch again."},
+    },
+)
+async def send_batch(batch: BatchRequest, write_key: WriteKeyAuth, service: IngestServiceDep):
+    """
+    Send up to **100 events** (gzip with `Content-Encoding: gzip` is welcome).
+
+    **200** always means "the batch was handled": look at each `results[i]`
+    (the answer for `events[i]`):
+    - `ACCEPTED`: stored.
+    - `DUPLICATE`: already stored by an earlier attempt. Treat it as sent.
+    - `REJECTED` + `code`: refused for good (`INVALID_NAME`, `TOO_OLD`, ...).
+      Drop it; sending it again gives the same answer.
+
+    Errors for the WHOLE request:
+    - **401** `INVALID_WRITE_KEY`: stop sending, tell the developer.
+    - **413** `PAYLOAD_TOO_LARGE` / `TOO_MANY_EVENTS`: send fewer events per request.
+    - **422** `VALIDATION_ERROR`: the envelope (sentAt, context) is wrong: an SDK bug.
+    - **429** `RATE_LIMITED`, **503** `SERVER_BUSY`: wait `Retry-After` seconds, retry the same batch.
+    """
+    # Checked here, not with Field(max_length=100): Pydantic would answer 422
+    # VALIDATION_ERROR, which the SDK must treat as "don't retry this batch".
+    # 413 says "too big: split it", and the events are kept.
+    if len(batch.events) > settings.max_events_per_batch:
+        raise TooManyEventsError(
+            f"At most {settings.max_events_per_batch} events per request (this one had {len(batch.events)}). Split the batch."
+        )
+
+    # The token bucket of this write key: one token per event (app/core/token_bucket.py).
+    if settings.ingest_rate_limit_enabled:
+        decision = await take_tokens(
+            bucket=str(write_key.key_id),
+            cost=len(batch.events),
+            rate=settings.ingest_events_per_second,
+            burst=settings.ingest_burst_events,
+        )
+        if not decision.allowed:
+            raise RateLimitedError("Too many events for this write key. Retry later.", decision.retry_after_seconds)
+
+    return await service.ingest(write_key.project_id, batch)

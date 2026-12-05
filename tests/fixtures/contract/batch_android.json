@@ -1,0 +1,42 @@
+{
+  "sentAt": "2026-12-05T12:00:29.512Z",
+  "context": {
+    "sdkName": "tracklite-android",
+    "sdkVersion": "1.0.0",
+    "appVersion": "1.0",
+    "appBuild": "1",
+    "os": "Android",
+    "osVersion": "15",
+    "deviceModel": "sdk_gphone64_arm64",
+    "deviceManufacturer": "Google",
+    "locale": "en-US",
+    "timeZone": "Asia/Karachi"
+  },
+  "events": [
+    {
+      "id": "5b0f8a52-7c1e-4b9a-8f3d-2a6c1e9b7d40",
+      "name": "app_opened",
+      "timestamp": "2026-12-05T12:00:01.204Z",
+      "anonymousId": "e3a1c6f0-9d2b-4f57-a8c4-61b0d7e2f913",
+      "sessionId": "c8d2f1a4-3b6e-4e09-9a75-0f4e2d1c8b36",
+      "properties": {}
+    },
+    {
+      "id": "9e4c2d71-0a5f-4c8b-b316-7d2e9f1a6c05",
+      "name": "screen_viewed",
+      "timestamp": "2026-12-05T12:00:03Z",
+      "anonymousId": "e3a1c6f0-9d2b-4f57-a8c4-61b0d7e2f913",
+      "sessionId": "c8d2f1a4-3b6e-4e09-9a75-0f4e2d1c8b36",
+      "properties": {"screen": "Home"}
+    },
+    {
+      "id": "1f7a3e90-6b2c-4d15-8e4a-9c0b5d3f2e71",
+      "name": "purchase_completed",
+      "timestamp": "2026-12-05T12:00:27.981Z",
+      "anonymousId": "e3a1c6f0-9d2b-4f57-a8c4-61b0d7e2f913",
+      "userId": "user-42",
+      "sessionId": "c8d2f1a4-3b6e-4e09-9a75-0f4e2d1c8b36",
+      "properties": {"plan": "pro", "price": "9.99", "currency": "USD"}
+    }
+  ]
+}

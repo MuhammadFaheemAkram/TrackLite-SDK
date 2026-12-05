@@ -10,6 +10,8 @@ Shared test setup (pytest fixtures), carried over from RoamReady.
     moves the clock (frozen_clock.set("...")); the rate limiter and the
     write-key cache read the same clock
   - the write-key cache starts empty in every test
+  - Phase 2: Redis database 11 (never TrackLite's 8), emptied before every
+    test; the events partitions around the frozen date are created once
 
 Clients (dashboard users):
   client          anonymous
@@ -20,6 +22,7 @@ Clients (dashboard users):
 Helpers:
   create_project(client, name)  -> (project json, plain write key)
   sdk_client(write_key)         an SDK-style client: Authorization: Bearer tl_live_…
+  make_batch(...) / make_event(...)   POST /v1/batch bodies (tests/batches.py)
 """
 
 import asyncio
@@ -32,11 +35,19 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 import app.core.clock as clock_module
 from app.core.config import settings
-from app.core.database import create_db_engine, get_db
-from app.core.security import hash_password
-from app.core.write_keys import clear_cache
-from app.main import app
-from app.models import Base, User
+
+# Phase 2: the tests' own Redis database, set BEFORE anything creates the
+# client (app/core/redis_client.py reads the URL on first use).
+TEST_REDIS_URL = "redis://localhost:6379/11"
+settings.redis_url = TEST_REDIS_URL
+
+from app.core.database import create_db_engine, get_db  # noqa: E402
+from app.core.security import hash_password  # noqa: E402
+from app.core.write_keys import clear_cache  # noqa: E402
+from app.core.redis_client import close_redis, get_redis  # noqa: E402
+from app.services.partitions import ensure_partitions  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import Base, User  # noqa: E402
 
 if settings.test_database_url is None:
     raise RuntimeError("Set TEST_DATABASE_URL in .env before running the tests.")
@@ -65,10 +76,20 @@ async def create_test_tables():
     async with test_engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
         await connection.run_sync(Base.metadata.create_all)
+    # The daily partitions of `events` (no partition = no INSERT), around
+    # the frozen date: 2026-11-04 .. 2026-12-12.
+    async with TestSessionLocal() as session:
+        await ensure_partitions(session, FROZEN_NOW.date())
+        await session.commit()
     yield
+    await close_redis()
     async with test_engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all)
     await test_engine.dispose()
+
+
+# Every test starts at this moment (frozen_clock below).
+FROZEN_NOW = datetime(2026, 12, 5, 12, 0, 30, tzinfo=UTC)
 
 
 class FrozenClock:
@@ -88,7 +109,7 @@ class FrozenClock:
 @pytest.fixture(autouse=True)
 def frozen_clock(monkeypatch) -> FrozenClock:
     """30 seconds into a minute: the rate limiter's window never flips during a test."""
-    frozen = FrozenClock(datetime(2026, 12, 5, 12, 0, 30, tzinfo=UTC))
+    frozen = FrozenClock(FROZEN_NOW)
     monkeypatch.setattr(clock_module, "utc_now", frozen.now)
     return frozen
 
@@ -102,12 +123,30 @@ def empty_write_key_cache():
 
 
 @pytest.fixture(autouse=True)
+async def empty_redis():
+    """Before every test: Redis database 11 empty (token buckets, ingest counters)."""
+    await get_redis().flushdb()
+    yield
+
+
+@pytest.fixture
+async def redis_down(monkeypatch):
+    """Point the app at a port where no Redis listens: every Redis call fails fast."""
+    await close_redis()
+    monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:1/11")
+    yield
+    await close_redis()
+    monkeypatch.setattr(settings, "redis_url", TEST_REDIS_URL)
+
+
+@pytest.fixture(autouse=True)
 async def clean_tables():
     """After every test: remove all rows."""
     yield
     async with test_engine.begin() as connection:
         await connection.execute(
-            text("TRUNCATE users, refresh_tokens, rate_limit_counters, projects, project_members, write_keys RESTART IDENTITY CASCADE")
+            text("TRUNCATE users, refresh_tokens, rate_limit_counters, projects, project_members, write_keys, "
+                "events, event_contexts, ingest_stats RESTART IDENTITY CASCADE")
         )
 
 

@@ -32,6 +32,7 @@ from alembic import context
 # CUSTOMIZED: our settings and ALL models (importing app.models registers every table).
 from app.core.config import settings
 from app.models import Base
+from app.services.partitions import is_events_partition
 
 config = context.config
 
@@ -40,6 +41,16 @@ if config.config_file_name is not None:
 
 # CUSTOMIZED: the "desired" schema that --autogenerate compares with the real database.
 target_metadata = Base.metadata
+
+# CUSTOMIZED (Phase 2): the daily partitions of `events` (events_20261205, ...)
+# are created by app/services/partitions.py, not by migrations. They exist in
+# the database but not in the models, so autogenerate would "helpfully" add
+# DROP TABLE for each of them. This filter makes Alembic look away.
+def include_name(name, type_, parent_names) -> bool:
+    if type_ == "table" and is_events_partition(name):
+        return False
+    return True
+
 
 # CUSTOMIZED: single source of truth for the connection string (.env), not alembic.ini.
 DATABASE_URL = settings.database_url
@@ -50,6 +61,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=DATABASE_URL,
         target_metadata=target_metadata,
+        include_name=include_name,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -62,6 +74,7 @@ def do_run_migrations(connection: Connection) -> None:
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
+        include_name=include_name,
         compare_type=True,  # CUSTOMIZED: also detect column TYPE changes
     )
     with context.begin_transaction():

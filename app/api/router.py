@@ -26,3 +26,4 @@ dashboard_router.include_router(projects.router, responses=DASHBOARD)
 
 sdk_router = APIRouter()
 sdk_router.include_router(sdk.router)
+sdk_router.include_router(sdk.batch_router)

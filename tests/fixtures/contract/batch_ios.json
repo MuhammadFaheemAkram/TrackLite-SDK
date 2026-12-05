@@ -1,0 +1,42 @@
+{
+  "sentAt": "2026-12-05T12:00:29.871Z",
+  "context": {
+    "sdkName": "tracklite-ios",
+    "sdkVersion": "1.0.0",
+    "appVersion": "1.0",
+    "appBuild": "1",
+    "os": "iOS",
+    "osVersion": "26.1",
+    "deviceModel": "iPhone17,1",
+    "deviceManufacturer": "Apple",
+    "locale": "en_PK",
+    "timeZone": "Asia/Karachi"
+  },
+  "events": [
+    {
+      "id": "3C9E1B07-58A2-4F6D-9B1E-0D7A2C4E8F53",
+      "name": "app_opened",
+      "timestamp": "2026-12-05T12:00:02.118Z",
+      "anonymousId": "A7D4E2C1-0F3B-4E8A-9C56-B2D1E0F7A394",
+      "sessionId": "F1E2D3C4-B5A6-4978-8695-A4B3C2D1E0F9",
+      "properties": {}
+    },
+    {
+      "id": "8D2F6A14-C37B-4E90-A1D5-6B8E0F2C9A71",
+      "name": "button_tapped",
+      "timestamp": "2026-12-05T12:00:12.640Z",
+      "anonymousId": "A7D4E2C1-0F3B-4E8A-9C56-B2D1E0F7A394",
+      "sessionId": "F1E2D3C4-B5A6-4978-8695-A4B3C2D1E0F9",
+      "properties": {"button": "Upgrade", "screen": "Settings"}
+    },
+    {
+      "id": "E6B0C9D2-4A17-4F3E-8B25-D9C1A0E7F468",
+      "name": "purchase_completed",
+      "timestamp": "2026-12-05T12:00:28.402Z",
+      "anonymousId": "A7D4E2C1-0F3B-4E8A-9C56-B2D1E0F7A394",
+      "userId": "user-42",
+      "sessionId": "F1E2D3C4-B5A6-4978-8695-A4B3C2D1E0F9",
+      "properties": {"plan": "pro", "price": "9.99", "currency": "USD"}
+    }
+  ]
+}

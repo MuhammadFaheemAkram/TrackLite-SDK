@@ -45,3 +45,46 @@ A seed that invents a new key on every run breaks every client after each databa
 `QueryCounter` hooks SQLAlchemy's `before_cursor_execute`. Two traps showed up here:
 - resetting the counter must clear the list of statements too, not just the number;
 - the pool sends its own `SELECT 1` (`pool_pre_ping`) when it hands out a connection, so count the statements you care about (here, those touching `write_keys`), not every SELECT.
+
+---
+
+## Phase 2: Ingestion
+
+### Per-item answers inside a 200
+A batch is 100 independent things. Answering with one status would force the phone to retry all 100 for one bad event (forever, since it stays bad), or drop 99 good ones. So: HTTP status for the REQUEST (auth, size, rate limit, server trouble: retry those), and a result per EVENT inside the 200 (`REJECTED` is final). That's why the schema has `events: list[Any]` and the event rules are plain Python.
+
+### Exactly-once is a team effort
+The network can only promise "at least once": the phone retries until it hears back, and sometimes the answer is what got lost. The server turns that into "counted once" with an id made on the PHONE and a unique key. `INSERT … ON CONFLICT DO NOTHING RETURNING id` returns only the rows it really inserted, so the answer can say which were duplicates.
+
+### A unique key on a partitioned table includes the partition key
+Each partition checks uniqueness on its own rows. So the key is (project, day, id), and the day must be the same on every retry, or the retry lands in another partition and isn't caught. Our day is the corrected day, which can shift a little between retries, so we also look for the id on the neighbouring days before inserting.
+
+### Clock skew
+`corrected = timestamp + (received_at − sentAt)`. The phone's error appears in both `timestamp` and `sentAt`, so it cancels out. What's left is the network delay. Rules like "older than 31 days" must be judged AFTER the correction, or every phone with a wrong clock gets its events refused.
+
+### Partitions must exist before the rows
+No partition for a row = the INSERT fails. Create them ahead (worker), at startup (API), and on demand (catch SQLSTATE 23514 "no partition", create, retry once). `CREATE TABLE … (LIKE events)` + `ATTACH PARTITION` takes a lighter lock than `CREATE TABLE … PARTITION OF`. An advisory lock stops two processes creating the same table.
+
+### One statement, one snapshot
+`WITH ins AS (INSERT … ON CONFLICT DO NOTHING RETURNING id) SELECT … UNION SELECT …` looks clever, but when another transaction inserts the same row at the same time, our INSERT waits for it and then does nothing, and our SELECT (same statement, same snapshot, taken BEFORE the other one committed) can't see it either. A second, separate SELECT can.
+
+### Never decompress first and check after
+gzip lets 50 KB become 50 MB. `zlib.decompressobj().decompress(data, max_length)` stops producing output at the limit. Check `Content-Length`, count while reading, cap while decompressing.
+
+### Where to read a body in FastAPI
+FastAPI reads the body inside a try/except that turns ANY error into a plain 400. To keep our own 413 / 415 codes, a custom `APIRoute` reads the body BEFORE calling FastAPI's handler and leaves the result in Starlette's cache (`request._body`).
+
+### Token bucket vs fixed window
+A fixed window ("100 per minute") counts requests and allows double the limit around the window edge. A token bucket counts what you choose (events), allows bursts up to the bucket size, and refills smoothly. In Redis it's one Lua script, so concurrent requests can't both spend the same tokens.
+
+### Fail open, or fail closed?
+The login limiter fails CLOSED (it's in PostgreSQL: if that's down, nothing works anyway). The ingest limiter fails OPEN: Redis being down must not make every phone in the world get errors and retry harder. Decide per limiter, and write it down.
+
+### Hot rows
+`UPDATE stats SET n = n + 1 WHERE minute = now` from every request makes them all queue on one row lock. Count in Redis (`HINCRBY`, no lock), copy the totals later. Copy with OVERWRITE semantics (`SET n = EXCLUDED.n`), so a job that crashes after its COMMIT and runs again writes the same numbers.
+
+### A race test needs the right barrier
+The dedupe race test first hung: the second request was waiting for the first one's uncommitted CONTEXT row, before ever reaching the barrier. A barrier only works if nothing before it can block on the other request. The fix: create the context in a warm-up batch first.
+
+### Batching is the whole game
+One process stored ~850 events/s at 1 event per request and ~8,500 at 100. Doubling the clients doubled the latency and added nothing: a CPU-bound process. The per-request overhead (HTTP, auth, a transaction, a COMMIT) is paid once per batch, so bigger batches win until the work per event dominates.

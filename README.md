@@ -2,11 +2,22 @@
 
 The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjects/TrackLite`, iOS: `~/BitFuse/iOS/TrackLite`). It is the 8th backend in this learning series, and the first one whose main callers are **apps, not people**: every app with the SDK inside sends its events here.
 
-- **Stack:** async FastAPI, SQLAlchemy 2 (`AsyncSession`, asyncpg), Alembic, PostgreSQL 18, pytest. Redis + arq arrive in Phase 2. It is the same stack as Evently, Momentum, ConnectHub, DevJourney and RoamReady.
+- **Stack:** async FastAPI, SQLAlchemy 2 (`AsyncSession`, asyncpg), Alembic, PostgreSQL 18, Redis + arq (from Phase 2), pytest. It is the same stack as Evently, Momentum, ConnectHub, DevJourney and RoamReady.
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 1 (this version):**
+**Phase 2 (this version): ingestion.**
+- `POST /v1/batch`: up to 100 events per request, gzip, a 512 KB limit (zip bombs included), and **one result per event**: `ACCEPTED`, `DUPLICATE` or `REJECTED` with a code;
+- **clock-skew correction** with the batch's `sentAt` (a phone 2 hours slow still gets its events at the right time), then the 31-days-old / 1-day-ahead rules;
+- the `events` table **partitioned by day**, partitions kept ready by the API, the worker and the ingest service itself;
+- **de-duplication by event id**: a retried batch never counts twice, even across midnight, even when two copies race;
+- `event_contexts`: the SDK / app / OS / device stored once, not on every event;
+- a **token bucket per write key** in Redis (2,000 events/s, bursts of 10,000), failing open;
+- per-minute **ingest counters** in Redis, copied to `ingest_stats` by the arq worker;
+- the SDK contract ([docs/SDK_CONTRACT.md](docs/SDK_CONTRACT.md)), with fixture files the Android and iOS tests will share;
+- a first measurement: ~850 events/s at 1 event per request, ~8,500 at 100 (one process).
+
+**Phase 1:**
 - dashboard accounts (register, login, refresh, logout) for the people who READ analytics;
 - projects (one per app), each with a reporting time zone, and members with roles OWNER / VIEWER;
 - **write keys**: the credential the SDK sends. Stored as SHA-256 hashes, shown in full once, two active at a time so a key can be rotated, revocable;
@@ -67,6 +78,14 @@ psql -h localhost -d postgres -c "CREATE ROLE tracklite_api_user LOGIN PASSWORD 
 psql -h localhost -d postgres -c "CREATE DATABASE tracklite_db OWNER tracklite_api_user" -c "CREATE DATABASE tracklite_test_db OWNER tracklite_api_user"
 ```
 
+**Redis** (Phase 2) must be running on `localhost:6379`:
+
+```bash
+brew services run redis
+```
+
+TrackLite uses database **8** (`REDIS_URL`); the tests use **11** and empty it before every test.
+
 **`.env`** (git-ignored, `chmod 600`) holds:
 - `DATABASE_URL`, `TEST_DATABASE_URL`;
 - `JWT_SECRET_KEY` (32+ characters);
@@ -91,9 +110,17 @@ python3 -c "import secrets; print('tl_live_' + secrets.token_urlsafe(24))"
 .venv/bin/uvicorn app.main:app --port 8012
 ```
 
+The worker (a second terminal): partition maintenance and the ingest counters.
+
+```bash
+.venv/bin/arq app.jobs.worker.WorkerSettings
+```
+
+The API works without it (it prepares partitions at startup and creates a missing one itself); only the per-minute counters wait for it.
+
 Open http://127.0.0.1:8012/docs. Swagger's **Authorize** dialog has two boxes:
 - **OAuth2PasswordBearer**: log in as `demo@tracklite.app` (OWNER of "TrackLite Sample") or `viewer@tracklite.app` (VIEWER), password `DEMO_USER_PASSWORD`;
-- **WriteKey**: paste `DEMO_WRITE_KEY` to try `GET /v1/config`.
+- **WriteKey**: paste `DEMO_WRITE_KEY` to try `GET /v1/config` and `POST /v1/batch`.
 
 The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 
@@ -111,11 +138,17 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-55 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`).
+188 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+
+**Measure ingestion** (the API running; see the script's docstring for the rate limit):
+
+```bash
+.venv/bin/python -m scripts.measure_ingest
+```
 
 ---
 
-## API (Phase 1)
+## API (Phases 1–2)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -146,6 +179,7 @@ A stranger gets **404** for every project route (the project might as well not e
 | Method + path | What |
 | --- | --- |
 | `GET /v1/config` | the SDK's server-side settings. `ETag` + `Cache-Control: private, max-age=300`; `If-None-Match` → **304**. **401 INVALID_WRITE_KEY** for a missing, unknown or revoked key |
+| `POST /v1/batch` | up to 100 events (gzip welcome). **200** with one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code). **413** too big / too many, **415** encoding, **422** envelope, **429** rate limited (`Retry-After`). The full contract: [docs/SDK_CONTRACT.md](docs/SDK_CONTRACT.md) |
 
 ```json
 {"enabled": true, "batchSize": 20, "flushIntervalSeconds": 900, "samplingRate": 1.0,
@@ -168,12 +202,15 @@ app/
     routes/
       auth.py  me.py         dashboard accounts
       projects.py            projects, write keys, members
-      sdk.py                 GET /v1/config
+      sdk.py                 GET /v1/config, POST /v1/batch
       health.py              /health, /ready
   core/
     config.py                settings from .env
     database.py              the async engine and sessions
-    write_keys.py            NEW: make, hash and check write keys; the per-process cache
+    write_keys.py            make, hash and check write keys; the per-process cache
+    request_body.py          NEW: the size limit and gzip for POST /v1/batch (a custom route class)
+    token_bucket.py          NEW: the per-key token bucket (a Lua script in Redis), fail open
+    redis_client.py          NEW: one Redis client per process, short timeouts
     http_cache.py            ETag from content, If-None-Match, 304
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
     rate_limit.py            login / register limits (a table, fixed windows)
@@ -182,8 +219,11 @@ app/
     clock.py db_errors.py    the injectable clock; which constraint failed
   domain/
     sdk_config.py            the default SDK settings (pure, no database)
+    events.py                NEW: the rules for one event + clock-skew correction (pure)
+  jobs/                      NEW: the arq worker and its two cron jobs
   models/                    users, refresh_tokens, rate_limit_counters,
-                             projects, project_members, write_keys
+                             projects, project_members, write_keys,
+                             events (partitioned by day), event_contexts, ingest_stats
   schemas/                   request / response shapes (camelCase JSON)
   services/
     project_access.py        THE access check: 404 strangers, 403 low role, lock option
@@ -191,9 +231,14 @@ app/
     write_key_service.py     keys: the limit under a lock, revoke, rotation
     member_service.py        members: the last-owner rule under a lock
     auth_service.py me_service.py
-alembic/versions/            one migration so far
-scripts/seed_demo_data.py    the demo accounts, project and key
-tests/                       55 tests (conftest.py explains the fixtures)
+    ingest_service.py        NEW: a batch from JSON to rows: dedupe, contexts, the missing-partition retry
+    partitions.py            NEW: daily partitions, CREATE + ATTACH under an advisory lock
+    ingest_stats.py          NEW: per-minute counters, Redis -> PostgreSQL
+alembic/versions/            two migrations
+scripts/seed_demo_data.py    the demo accounts, project, key (and partitions)
+scripts/measure_ingest.py    NEW: events per second for 1, 20 and 100 events per request
+tests/                       188 tests (conftest.py explains the fixtures)
+tests/fixtures/contract/     NEW: the exact batches the Android and iOS SDKs will send
 ```
 
 ---
@@ -227,6 +272,63 @@ Measured on the dev server: the first request 6.4 ms (the SELECT and the `last_u
 
 ---
 
+## One Request, Start to Finish: `POST /v1/batch`
+
+```text
+SDK:  POST /v1/batch          Content-Encoding: gzip     Authorization: Bearer tl_live_…
+      {"sentAt": …, "context": {…}, "events": [ 20 events ]}
+
+1. request_body.LimitedBodyRoute     Content-Length > 512 KB? 413 at once
+                                     read the stream, counting; gunzip with max_length (no zip bombs)
+2. deps.get_write_key                the key -> project (cache, as for /v1/config)
+3. FastAPI + BatchRequest            the ENVELOPE: sentAt (ISO, never a number), context, a list
+                                     (wrong -> 422 for the whole batch: an SDK bug)
+4. routes/sdk.py                     more than 100 events -> 413 TOO_MANY_EVENTS ("split it")
+                                     token bucket: 20 tokens from this key's bucket, or 429 + Retry-After
+5. ingest_service.ingest
+     a. offset = received_at - sentAt                                     (the phone's clock error)
+     b. each event: domain/events.validate_event -> ValidEvent or Rejection(code)
+        corrected ts = timestamp + offset; TOO_OLD / IN_FUTURE judged on it
+        the same id twice in this batch -> DUPLICATE
+     c. event_contexts: SELECT by (project, sha256 of the context); INSERT only if new
+     d. SELECT id FROM events WHERE project_id = $1
+            AND event_date IN (each day ± 1)  AND id IN (…)               (partition pruning)
+     e. INSERT INTO events VALUES (…), (…), …  ON CONFLICT DO NOTHING RETURNING id
+        (no partition for a day? roll back, create it, run d + e once more)
+     f. COMMIT                                                            (now a 200 is true)
+     g. Redis: HINCRBY tl:ingest:<project>:<minute> accepted 18 …         (best effort)
+6. 200 {"accepted": 18, "duplicates": 1, "rejected": 1, "results": [ one per event, in order ]}
+```
+
+Measured on the dev server (one uvicorn process, 8 concurrent clients, gzip, rate limit off):
+
+| Events per request | Requests/s | Events/s | p50 | p95 |
+| --- | --- | --- | --- | --- |
+| 1 | 849 | 849 | 9.0 ms | 12.0 ms |
+| 20 | 315 | 6,295 | 24.4 ms | 35.0 ms |
+| 100 | 85 | 8,498 | 92.7 ms | 118.6 ms |
+
+Batching is the whole game: 100 events per request store 10× more per second than 1 per request. With 16 clients instead of 8, the events per second stayed the same and the latency doubled: one process is CPU-bound (Python checking each event, building one big INSERT). More processes, `COPY` and a Redis buffer are Phase 8's comparison.
+
+---
+
+## Design Decisions (Phase 2)
+
+- **One result per event, not one status per request.** A Pydantic model per event would fail all 100 for one bad one. The envelope is Pydantic (wrong = an SDK bug = 422); each event is checked by plain Python and gets `ACCEPTED`, `DUPLICATE` or `REJECTED` + a code. `REJECTED` is final, so the SDK drops it instead of retrying it forever.
+- **A 200 means "committed".** The answer waits for PostgreSQL's COMMIT. Faster ("acknowledge after Redis") is possible, and Phase 8 measures what it risks.
+- **Correct the clock with `sentAt`.** `ts = timestamp + (received_at − sentAt)`. The phone's clock error cancels out; only the network delay remains. Both times are kept (`client_ts`, `ts`).
+- **The partition day is the corrected day (a change from the plan).** The plan said the client timestamp's day, because it's the same on every retry. But a phone set to 2015 would need a 2015 partition, and wrong clocks are exactly what we correct. So: the corrected day, plus a lookup of the id in the day before and after, which catches a retry that a different skew moved across midnight. A retry moved by more than a day would be stored twice: documented, accepted.
+- **Two dedupe checks.** The neighbour-day SELECT (the midnight case) and `ON CONFLICT DO NOTHING RETURNING id` (two copies racing). The race test holds both requests between the two steps with a barrier; without `ON CONFLICT` it fails every time.
+- **Partitions created ahead, and on demand.** 31 days back to 7 ahead, at API startup, by the worker daily, by the seed. If a day is still missing, the ingest service creates it and retries the batch once. No DEFAULT partition (rows in it would block creating the real one). `CREATE TABLE … (LIKE events)` + `ATTACH PARTITION` takes a lighter lock than `PARTITION OF`.
+- **No foreign keys on `events`.** One parent lookup per row, 100 per batch, for a check the ingest service already did. A deliberate trade for an append-only log.
+- **Contexts stored once.** A batch's SDK/app/OS/device goes into `event_contexts` (unique by a SHA-256 of its JSON); each event stores a BIGINT. SELECT first, INSERT only if new (no burnt sequence values), SELECT again after a lost race.
+- **The body is read by our route class, before FastAPI.** A size limit before reading, while reading and while gunzipping (`max_length`). Done before FastAPI's own handler, because FastAPI turns any error from `Request.body()` into a plain 400.
+- **More than 100 events is a 413, not a 422.** 413 tells the SDK "split it"; 422 would say "this batch is broken".
+- **A token bucket per write key, in Redis, failing open.** Events cost tokens (not requests), bursts are allowed, refills are smooth; one Lua script keeps it atomic across processes. If Redis is down, ingestion continues without a limit: Redis must never be the reason phones get errors.
+- **Counters in Redis, copied every minute.** `UPDATE ingest_stats SET accepted = accepted + n` would make one hot row per project and minute. `HINCRBY` holds no lock; the worker writes the minute's totals (overwrite, so a second copy changes nothing).
+
+---
+
 ## Design Decisions (Phase 1)
 
 - **Two APIs, two prefixes, two credentials.** `/api/v1` for people (JWT), `/v1` for SDKs (write keys). They share the `Authorization: Bearer` header because every HTTP client makes it easy, but a credential sent to the other API is simply invalid there (tested both ways). The short `/v1` paths could later move to their own host (`ingest.…`) and scale on their own.
@@ -251,3 +353,11 @@ Measured on the dev server: the first request 6.4 ms (the SELECT and the `last_u
 3. Set `WRITE_KEY_CACHE_SECONDS=0` in `.env`, restart, and call `/v1/config` twice. Turn on `SQL_ECHO=true`: how many queries does each request send now?
 4. Remove `lock=True` from `MemberService.change_role` and run `tests/test_members.py`. Which test fails, and what does the database end up with?
 5. Log in as `viewer@tracklite.app` and try `GET /projects/{id}/keys`. Why is that a 403 and not a 404?
+
+**Phase 2:**
+
+6. Send `tests/fixtures/contract/batch_android.json` with the demo key (Swagger or curl) twice. Compare the two answers and count the rows in `events`.
+7. Change the batch's `sentAt` to 3 hours earlier and send it with NEW event ids. Compare `client_ts` and `ts` in the database. Which one would a chart use?
+8. `EXPLAIN SELECT count(*) FROM events WHERE event_date = CURRENT_DATE` and the same without the `WHERE`. How many partitions does each plan read?
+9. Stop Redis (`brew services stop redis`) and send a batch. What happens to the rate limit and to the counters? What does the log say?
+10. In `ingest_service.py`, change `(-1, 0, 1)` to `(0,)` and run `tests/test_batch.py`. Which test fails, and what would it mean for a real app?

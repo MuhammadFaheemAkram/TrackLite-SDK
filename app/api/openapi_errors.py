@@ -20,13 +20,15 @@ from typing import Any
 from app.schemas.errors import ErrorResponse
 
 DESCRIPTIONS = {
-    400: "The body isn't readable (not valid JSON, not UTF-8).",
+    400: "The body isn't readable (not valid JSON, not UTF-8, or broken gzip: `INVALID_GZIP`).",
     401: "Missing, invalid or expired access token, or the account is disabled (`UNAUTHORIZED`).",
     403: "Not allowed: your role in this project (`FORBIDDEN`).",
     404: "No such item, or not in a project you belong to (`NOT_FOUND`).",
     409: "Conflicts with the current state (`CONFLICT`, `EMAIL_TAKEN`, `KEY_LIMIT`, ...).",
     410: "Existed, but is gone: an expired link or file (`GONE`).",
     412: "If-Match doesn't match: someone changed it since you loaded it (`PRECONDITION_FAILED`).",
+    413: "Too big: the body is over the size limit (`PAYLOAD_TOO_LARGE`) or has too many events (`TOO_MANY_EVENTS`). Send fewer events per request.",
+    415: "Content-Encoding other than gzip (`UNSUPPORTED_ENCODING`).",
     422: "Invalid input (`VALIDATION_ERROR`, with `errors`) or a rule refused it (`BUSINESS_RULE` and specific codes).",
     428: "If-Match is required for this change (`PRECONDITION_REQUIRED`).",
     429: "Too many requests: wait `Retry-After` seconds (`RATE_LIMITED`).",

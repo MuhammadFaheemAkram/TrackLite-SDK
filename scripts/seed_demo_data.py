@@ -14,6 +14,7 @@ Creates, if missing (running it again changes nothing):
      Only its hash is stored. The Android and iOS sample apps keep the same
      key in their own UNTRACKED config files (local.properties / an
      .xcconfig), never in git.
+  4. (Phase 2) the daily partitions of `events`, 31 days back to 7 days ahead
 
 Why a key from .env instead of a new random one? A key's plain text exists
 only when it is created. If the seed made a new key each run, the sample
@@ -27,11 +28,13 @@ import uuid
 
 from sqlalchemy import select
 
+from app.core import clock
 from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.core.security import hash_password
 from app.core.write_keys import hash_write_key, shown_prefix
 from app.models import Project, ProjectMember, ProjectRole, User, WriteKey
+from app.services.partitions import ensure_partitions
 
 OWNER_EMAIL = "demo@tracklite.app"
 OWNER_NAME = "Demo Owner"
@@ -98,6 +101,11 @@ async def seed() -> None:
             sys.exit(1)
 
         await session.commit()
+
+        created = await ensure_partitions(session, clock.utc_now().date())
+        await session.commit()
+        if created:
+            print(f"  created {len(created)} events partitions")
     await engine.dispose()
     print("Demo data ready.")
 

@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.1.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.2.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -85,6 +85,39 @@ class Settings(BaseSettings):
     # --- GET /v1/config ------------------------------------------------------
     # How long the SDK may reuse its copy before asking again (with If-None-Match).
     sdk_config_max_age_seconds: int = Field(default=300, ge=0)
+
+    # --- Redis (Phase 2) -----------------------------------------------------
+    # Database 8 is TrackLite's (the tests use 11). The other backends use 0,
+    # 2, 4, 6 and 12-15.
+    redis_url: str = "redis://localhost:6379/8"
+
+    # --- POST /v1/batch (Phase 2) --------------------------------------------
+    # The most events in one request. The SDKs send 20 by default; 100 gives
+    # room for a phone catching up after days offline.
+    max_events_per_batch: int = Field(default=100, ge=1, le=1000)
+    # The body, AFTER gzip is undone. 100 events of ~2 KB fit with room to spare.
+    max_batch_bytes: int = Field(default=512 * 1024, ge=1024)
+    # CLOCK SKEW: events are kept if their corrected time is at most this old...
+    max_event_age_days: int = Field(default=31, ge=1, le=31)
+    # ...and at most this far in the future.
+    max_event_future_hours: int = Field(default=24, ge=1)
+
+    # Rate limit per write key: a TOKEN BUCKET (app/core/token_bucket.py).
+    # Each event costs one token; the bucket refills at `rate` per second and
+    # holds at most `burst`. So a key can send 10,000 events at once after a
+    # quiet spell, and 2,000 a second for as long as it likes.
+    ingest_rate_limit_enabled: bool = True
+    ingest_events_per_second: float = Field(default=2000, gt=0)
+    ingest_burst_events: int = Field(default=10_000, ge=1)
+
+    # Daily partitions of `events` (app/services/partitions.py): kept ready
+    # this many days ahead of today. The past is covered back to
+    # max_event_age_days (older events are refused anyway).
+    partition_days_ahead: int = Field(default=7, ge=2, le=60)
+
+    # --- Worker (arq, Phase 2) ------------------------------------------------
+    worker_max_jobs: int = Field(default=10, ge=1)
+    worker_shutdown_wait_seconds: int = Field(default=30, ge=1)
 
     # Logging: LOG_JSON=true for servers (one JSON object per line).
     log_level: str = "INFO"
