@@ -1,0 +1,58 @@
+"""
+Application entry point.
+
+Run (project root, virtual env active):
+    fastapi dev app/main.py --port 8012
+
+Docs:  http://127.0.0.1:8012/docs
+(8000 Movie, 8001 SpendWise, 8002 Evently, 8004 Momentum, 8006 ConnectHub,
+8008 DevJourney, 8010 RoamReady.)
+
+ONE PROCESS, ONE EVENT LOOP (as in every async project so far): every
+`async def` endpoint runs on it, taking turns at each `await`.
+"""
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from app.api.router import dashboard_router, sdk_router
+from app.api.routes import health
+from app.core.config import settings
+from app.core.database import engine
+from app.core.exceptions import register_exception_handlers
+from app.core.logging import setup_logging
+from app.core.middleware import request_context_middleware
+
+# Configure logging FIRST, so everything below can log.
+setup_logging(settings.log_level, settings.log_json)
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(api: FastAPI) -> AsyncIterator[None]:
+    """Startup before `yield`, shutdown after it."""
+    yield  # the app serves requests while we're paused here
+    await engine.dispose()
+
+
+app = FastAPI(
+    lifespan=lifespan,
+    title=settings.app_name,
+    version=settings.app_version,
+    description=(
+        "Async FastAPI + PostgreSQL backend for the TrackLite analytics SDK (Android and iOS). "
+        "Two APIs: the **dashboard API** under `/api/v1` (people log in, manage projects, members "
+        "and write keys; later phases add insights, funnels and retention) and the **SDK API** "
+        "under `/v1` (apps authenticate with a project write key; `GET /v1/config` now, "
+        "`POST /v1/batch` from Phase 2)."
+    ),
+)
+
+register_exception_handlers(app)
+app.middleware("http")(request_context_middleware)
+app.include_router(health.router)
+app.include_router(dashboard_router, prefix=settings.api_v1_prefix)
+app.include_router(sdk_router, prefix=settings.sdk_v1_prefix)

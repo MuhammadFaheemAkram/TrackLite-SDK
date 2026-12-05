@@ -1,0 +1,25 @@
+# Virtual environment (recreate with: python3.15 -m venv .venv)
+.venv/
+
+# Secrets / local settings (.env holds the database URLs, JWT secret, demo password and demo write key)
+.env
+secrets/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# Runtime files (Phase 6: day archives before a partition is dropped)
+var/
+
+# Hypothesis example database (property tests, from Phase 2)
+.hypothesis/
+
+# Schemathesis example database (Phase 8)
+.schemathesis/

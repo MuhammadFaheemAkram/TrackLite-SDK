@@ -1,0 +1,206 @@
+"""
+WRITE KEYS: making them, and checking the one an SDK sends.
+
+    Authorization: Bearer tl_live_9fQxv2…   ->   which PROJECT is this?
+
+(What a write key is, and why it is stored as a hash: app/models/write_key.py.)
+
+THE HOT PATH
+From Phase 2, every POST /v1/batch from every phone runs this check. A
+popular app sends thousands of batches a minute, all with the SAME key. One
+SELECT per request would work, but it would be the same SELECT, with the same
+answer, thousands of times. So each API process keeps a small in-memory
+cache:
+
+    key hash -> (project id, key id), remembered for WRITE_KEY_CACHE_SECONDS (60)
+
+    request 1     cache miss -> SELECT -> remember it
+    requests 2..N cache hit  -> no database at all
+
+THE PRICE OF A CACHE: REVOCATION IS NOT INSTANT
+A key revoked at 10:00:00 can still be accepted until 10:01:00 by a process
+that checked it at 10:00:00 - 1 s. For a write key that's an acceptable
+trade (the worst case is one more minute of events from an old app
+version). The process that handles the revoke request forgets the key at
+once (forget_key below); the others catch up when their copy expires. A
+login token would never get this treatment (Phase 1 of every earlier
+project: a disabled user is refused on the very next request).
+
+Android analogy: an in-memory LruCache in front of a Room query, with a
+time-to-live.
+
+THE CLOCK: the cache's expiry reads clock.utc_now() (app/core/clock.py),
+so a test can move the time forward and see an entry expire.
+
+"LAST USED" WITHOUT A WRITE PER REQUEST
+The dashboard shows when a key was last used ("still in use? safe to
+revoke?"). Updating that column on every request would turn every read into
+a write. Instead it is written on a cache MISS, and only when the stored
+value is more than an hour old: at most one small UPDATE per key per hour
+per process.
+"""
+
+import hashlib
+import logging
+import secrets
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core import clock
+from app.core.config import settings
+from app.core.exceptions import UnauthorizedError
+from app.models.write_key import SHOWN_PREFIX_LENGTH, WRITE_KEY_PREFIX, WriteKey
+
+logger = logging.getLogger(__name__)
+
+# Characters after the prefix: what secrets.token_urlsafe() produces.
+_KEY_ALPHABET = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+MIN_SECRET_LENGTH = 20
+MAX_SECRET_LENGTH = 64
+
+# The cache stops growing here. Real projects have a handful of keys each,
+# so reaching it means someone is sending thousands of DIFFERENT valid keys:
+# then we simply start over (simple and safe; an LRU would be fancier).
+MAX_CACHED_KEYS = 10_000
+
+
+class InvalidWriteKeyError(UnauthorizedError):
+    """
+    401 INVALID_WRITE_KEY: missing, malformed, unknown or revoked.
+
+    ONE answer for all four: telling "unknown" from "revoked" would help
+    someone who is guessing keys. The SDKs treat this code as TERMINAL (stop
+    sending, log a clear message for the developer), never as "retry later":
+    retrying with a wrong key can't start working by itself.
+    """
+
+    code = "INVALID_WRITE_KEY"
+
+
+INVALID_KEY_MESSAGE = "Missing or invalid write key. Send 'Authorization: Bearer tl_live_…' with an active key of your project."
+
+
+@dataclass(frozen=True)
+class WriteKeyIdentity:
+    """Who is calling: the answer every SDK route gets from the check."""
+
+    project_id: uuid.UUID
+    key_id: uuid.UUID
+
+
+@dataclass(frozen=True)
+class _CacheEntry:
+    identity: WriteKeyIdentity
+    expires_at: datetime
+
+
+_cache: dict[str, _CacheEntry] = {}
+
+
+# ------------------------------------------------------------------ making keys
+
+
+def new_write_key() -> str:
+    """'tl_live_' + 32 random URL-safe characters (24 bytes = 192 bits from the OS)."""
+    return WRITE_KEY_PREFIX + secrets.token_urlsafe(24)
+
+
+def hash_write_key(plain_key: str) -> str:
+    """SHA-256, 64 hex characters: the only form of the key the database keeps."""
+    return hashlib.sha256(plain_key.encode("utf-8")).hexdigest()
+
+
+def shown_prefix(plain_key: str) -> str:
+    """'tl_live_9fQxv2…' -> 'tl_live_9fQx': enough to tell two keys apart in a list."""
+    return plain_key[:SHOWN_PREFIX_LENGTH]
+
+
+def looks_like_a_write_key(candidate: str) -> bool:
+    """
+    The shape only: our prefix, then 20-64 URL-safe characters. Checked
+    before hashing, so garbage (a JWT pasted by mistake, 10 KB of junk)
+    never reaches the database.
+    """
+    if not candidate.startswith(WRITE_KEY_PREFIX):
+        return False
+    secret = candidate[len(WRITE_KEY_PREFIX):]
+    if len(secret) < MIN_SECRET_LENGTH or len(secret) > MAX_SECRET_LENGTH:
+        return False
+    for character in secret:
+        if character not in _KEY_ALPHABET:
+            return False
+    return True
+
+
+# ------------------------------------------------------------------ checking keys
+
+
+async def authenticate_write_key(db: AsyncSession, plain_key: str | None) -> WriteKeyIdentity:
+    """The plain key from the request -> its project. Raises InvalidWriteKeyError (401)."""
+    if plain_key is None or not looks_like_a_write_key(plain_key):
+        raise InvalidWriteKeyError(INVALID_KEY_MESSAGE)
+
+    key_hash = hash_write_key(plain_key)
+    now = clock.utc_now()
+
+    cached = _cache.get(key_hash)
+    if cached is not None and cached.expires_at > now:
+        return cached.identity
+
+    row = (
+        await db.execute(
+            select(WriteKey.id, WriteKey.project_id, WriteKey.last_used_at).where(
+                WriteKey.key_hash == key_hash,
+                WriteKey.revoked_at.is_(None),
+            )
+        )
+    ).first()
+    if row is None:
+        _cache.pop(key_hash, None)  # an expired entry of a key revoked since
+        raise InvalidWriteKeyError(INVALID_KEY_MESSAGE)
+
+    identity = WriteKeyIdentity(project_id=row.project_id, key_id=row.id)
+    await _touch_last_used(db, row.id, row.last_used_at, now)
+
+    if len(_cache) >= MAX_CACHED_KEYS:
+        logger.warning("Write-key cache full (%s entries): starting over.", len(_cache))
+        _cache.clear()
+    _cache[key_hash] = _CacheEntry(identity=identity, expires_at=now + timedelta(seconds=settings.write_key_cache_seconds))
+    return identity
+
+
+async def _touch_last_used(db: AsyncSession, key_id: uuid.UUID, last_used_at: datetime | None, now: datetime) -> None:
+    """
+    Record "used now" if the stored value is older than the touch interval.
+
+    The WHERE repeats the age check, so two processes missing the cache at
+    the same moment don't both write: the second UPDATE matches 0 rows.
+    Committed at once: the SDK route's own transaction (Phase 2) must not
+    hold this row lock while it inserts events.
+    """
+    interval = timedelta(seconds=settings.write_key_touch_interval_seconds)
+    if last_used_at is not None and last_used_at > now - interval:
+        return
+    await db.execute(
+        update(WriteKey)
+        .where(
+            WriteKey.id == key_id,
+            or_(WriteKey.last_used_at.is_(None), WriteKey.last_used_at <= now - interval),
+        )
+        .values(last_used_at=now)
+    )
+    await db.commit()
+
+
+def forget_key(key_hash: str) -> None:
+    """Called when a key is revoked: THIS process stops accepting it at once."""
+    _cache.pop(key_hash, None)
+
+
+def clear_cache() -> None:
+    """Tests: every test starts with an empty cache."""
+    _cache.clear()

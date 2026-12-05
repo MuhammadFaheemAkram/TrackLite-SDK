@@ -1,0 +1,11 @@
+# Runtime dependencies (pinned: the same versions as RoamReady).
+# Phase 2 adds redis + arq (rate limits per write key, partition maintenance).
+fastapi[standard]==0.165.0
+uvicorn==0.54.0
+SQLAlchemy[asyncio]==2.1.9
+asyncpg==0.32.0
+alembic==1.20.1
+pydantic==2.14.4
+pydantic-settings==2.16.3
+pwdlib[argon2]==0.4.2
+PyJWT==2.15.1
