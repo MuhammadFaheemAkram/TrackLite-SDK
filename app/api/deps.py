@@ -41,6 +41,8 @@ from app.services.ingest_service import IngestService
 from app.services.funnel_service import FunnelService
 from app.services.data_request_service import DataRequestService
 from app.services.governance_service import GovernanceService
+from app.services.ingestion_health_service import IngestionHealthService
+from app.services.sdk_config_service import SdkConfigService
 from app.services.insights_service import InsightsService
 from app.services.retention_service import RetentionService
 from app.services.people_service import PeopleService
@@ -167,6 +169,20 @@ async def get_governance_service(db: DbSession, user: CurrentUser) -> Governance
 
 
 GovernanceServiceDep = Annotated[GovernanceService, Depends(get_governance_service)]
+
+
+async def get_sdk_config_service(db: DbSession, user: CurrentUser) -> SdkConfigService:
+    return SdkConfigService(db, user)
+
+
+SdkConfigServiceDep = Annotated[SdkConfigService, Depends(get_sdk_config_service)]
+
+
+async def get_ingestion_health_service(db: DbSession, user: CurrentUser) -> IngestionHealthService:
+    return IngestionHealthService(db, user)
+
+
+IngestionHealthServiceDep = Annotated[IngestionHealthService, Depends(get_ingestion_health_service)]
 
 
 async def get_data_request_service(db: DbSession, user: CurrentUser) -> DataRequestService:

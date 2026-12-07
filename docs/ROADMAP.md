@@ -51,7 +51,7 @@
   - measured on 10M events: the worst funnel 105 s → 6.3 s (a frame exclusion made `max()` quadratic; a bad row estimate chose 8M index lookups), retention 0.2–1.4 s.
 
   377 tests. See [PHASE_5_SUMMARY.md](PHASE_5_SUMMARY.md).
-- **Phase 6 built** (2026-12-05), waiting for review:
+- **Phase 6 committed** (`2b2de29`, 2026-12-07):
   - a tracking plan per project (OFF / FLAG / BLOCK, `PLAN_VIOLATION`, unplanned properties removed in BLOCK), violations counted in Redis and copied every minute;
   - PII rules applied before storing and publishing: HASH (HMAC with a per-project secret) or DROP, defaults for email / phone / password / token / secret;
   - retention 35–400 days per project: closed days archived to gzipped NDJSON (sha256, owner download), whole partitions DROPPED when no project needs them, one project's rows DELETEd otherwise, counts checked before either; rollups kept, a time-zone rebuild recounts only raw days;
@@ -59,6 +59,15 @@
   - measured on 10M events: the policy ~4.8 µs per event (~4 % of a batch); archiving 69,000 events/s, 7.9× smaller than in PostgreSQL; one day's DELETE 575 ms and 56 MB of WAL against DROP 17 ms and 0.3 MB; a DELETE request ~42 s, almost all of it rewriting archive files.
 
   454 tests. See [PHASE_6_SUMMARY.md](PHASE_6_SUMMARY.md).
+- **Phase 7 built** (2026-12-07), waiting for review:
+  - a remote SDK config per project (kill switch, batch size, flush interval, sampling, blocked events, session timeout), append-only versions with history, `version` added to `GET /v1/config`, served from the 30 s policy cache; the kill switch (`SDK_DISABLED`) and blocked events (`EVENT_BLOCKED`) also enforced at ingest;
+  - sampling per install (SHA-256 of the lower-cased anonymousId against rate × 2^32), shared test vectors; a test that a Phase 1 SDK reads today's config, a contract file with future fields;
+  - ingestion health per SDK version, by rejection code and per hour, with a lateness histogram and the live last-event time;
+  - key rotation in one call (`expiresAt`), refused keys cached, `lastRefusedAt`, a 401 that says the key was revoked or expired;
+  - an hourly week-over-week volume alert (rows + a log line) and a daily prune of old stats;
+  - measured on 11.8M ingest_stats rows (1,001 projects): the week-long health screen ~670 ms → 84 ms once the planner was told the disk is an SSD (`random_page_cost` 1.1: an index scan instead of a full scan); the volume alert 167 ms for 1,001 projects; `GET /v1/config` 1,555 requests/s with the policy cache, 629 without; a refused key 1.4 µs from the cache.
+
+  505 tests. See [PHASE_7_SUMMARY.md](PHASE_7_SUMMARY.md).
 
 ---
 
@@ -162,7 +171,8 @@ Fake-era shortcuts the backend must replace:
 - `events` PARTITION BY RANGE (event_date): project_id, id UUID, event_date, name, ts (corrected), client_ts, received_at, anonymous_id, user_id, session_id, properties JSONB, context_id
   - PRIMARY KEY (project_id, event_date, id); BRIN on `received_at`; B-tree on (project_id, name, ts)
 - `event_contexts` (de-duplicated SDK/OS/app/device combinations; events point at one instead of repeating it 100 times)
-- `ingest_stats` (project, minute, accepted, duplicate, rejected by code: the "ingestion health" numbers)
+- `ingest_stats` (project, minute, accepted, duplicate, rejected by code: the "ingestion health" numbers; Phase 7: + SDK name and version in the key, + a lateness histogram)
+- `sdk_config_versions`, `volume_alerts` (Phase 7)
 
 **Derived (built by the worker):**
 - `identities` (project_id, anonymous_id, user_id, first_seen): the identity graph
@@ -191,7 +201,7 @@ Fake-era shortcuts the backend must replace:
 
 **Governance (Phase 6):** `GET|PUT /projects/{id}/tracking-plan` · `GET /projects/{id}/schema-violations` · `POST /projects/{id}/data-requests` (export / delete a person) · `GET /projects/{id}/data-requests/{id}`
 
-**SDK control (Phase 7):** `GET|PUT /projects/{id}/sdk-config` · `GET /projects/{id}/ingestion-health`
+**SDK control (Phase 7):** `GET|PUT /projects/{id}/sdk-config` · `GET /projects/{id}/ingestion-health` (built: also `GET /projects/{id}/sdk-config/history` and `POST /projects/{id}/keys/{keyId}/rotate`)
 
 ---
 
@@ -253,6 +263,12 @@ Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES /
    - Ingestion health: accepted / duplicate / rejected by reason and by SDK version, data freshness (how late events arrive).
    - Key rotation done end to end (new key, both work, old key revoked, the SDK reports 401 clearly).
    - A volume alert: a cron compares the last hour with the same hour last week and records an alert when it drops by more than 50 % (logged; no email).
+   - **Decided when built:**
+     - the config is stored as append-only versions (the next number under the project's lock; the same settings again = no new version), each read as the defaults + what it stored; a PUT needs every field; `GET /v1/config` gains `version` (0 = defaults) and reads it through the 30 s policy cache;
+     - the server ENFORCES the kill switch (every event `SDK_DISABLED`, nothing stored) and blocked names (`EVENT_BLOCKED`, after the basic rules), so old app versions follow them too; sampling is only decided on the phone: `first 4 bytes of SHA-256(lower(trim(anonymousId))) < rate × 2^32`;
+     - health comes from `ingest_stats`, now keyed per minute AND SDK name + version, with a lateness histogram (1m, 5m, 15m, 1h, 6h, 1d, 7d, older; from the corrected time), up to 168 hours; the last event time is live from Redis;
+     - rotation is one call: a new key and `expiresAt` on the old one (default 7 days, 0 = revoke now); the 2-key limit counts expiring keys; a refused key is cached 60 s and touches `last_refused_at` hourly; the 401 keeps its code but says "revoked" / "expired";
+     - the alert checks the last 3 complete hours at :05:30, needs ≥ 100 events last week and < 50 % now, skips hours still in Redis and switched-off projects, and is UNIQUE per (project, hour); stats are pruned after 35 days, alerts after 90.
 8. **Production.**
    - Docker Compose (Postgres, Redis, API ×2, worker, nginx, Jaeger), OpenTelemetry off by default, Schemathesis over every operation.
    - The ingestion load test: thousands of simulated SDKs with retries; we count that every event sent was stored exactly once, including through a rolling restart.

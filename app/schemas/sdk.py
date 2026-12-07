@@ -12,18 +12,24 @@ An app built today keeps running for years with today's SDK. So:
     that needs /v2.
 """
 
-from pydantic import Field
+from typing import Annotated
 
-from app.schemas.common import CamelModel
+from pydantic import AfterValidator, ConfigDict, Field
+
+from app.domain.events import EVENT_NAME
+from app.domain.sdk_config import SdkSettings
+from app.schemas.common import CamelModel, UtcDateTime
+
+MAX_BLOCKED_EVENTS = 100
+MAX_CONFIG_HISTORY = 50
 
 
 class SdkConfigResponse(CamelModel):
     """
     GET /v1/config: settings the server can change without an app release.
 
-    Phase 1 answers the same defaults for every project (they match the SDKs'
-    own defaults, so nothing changes yet). Phase 7 lets an OWNER change them
-    per project: the kill switch, sampling, blocked events.
+    Phase 7: an OWNER changes them per project (PUT /api/v1/projects/{id}/sdk-config);
+    a project that never did gets the defaults (`version` 0).
     """
 
     enabled: bool = Field(description="false = the kill switch: the SDK stops collecting and sending, and drops its queue.")
@@ -32,3 +38,63 @@ class SdkConfigResponse(CamelModel):
     sampling_rate: float = Field(ge=0, le=1, description="Share of INSTALLS that send events (1.0 = all). Decided per install, so a person is in or out consistently.")
     blocked_events: list[str] = Field(description="Event names the SDK must drop before queueing them.")
     session_timeout_seconds: int = Field(ge=60, description="Time in the background after which the next event starts a new session (Phase 2).")
+    # Phase 7. ADDED to the answer: SDKs built before it ignore it (the
+    # forward-compatibility rule above, tested in tests/test_sdk_control.py).
+    version: int = Field(ge=0, description="Phase 7: 1, 2, 3... one per saved change; 0 = the defaults. For logs and support.")
+
+    @classmethod
+    def of(cls, settings: SdkSettings) -> "SdkConfigResponse":
+        return cls(
+            enabled=settings.enabled,
+            batch_size=settings.batch_size,
+            flush_interval_seconds=settings.flush_interval_seconds,
+            sampling_rate=settings.sampling_rate,
+            blocked_events=list(settings.blocked_events),
+            session_timeout_seconds=settings.session_timeout_seconds,
+            version=settings.version,
+        )
+
+
+def _event_names(names: list[str]) -> list[str]:
+    """Each a valid event name (the same rule as POST /v1/batch); the list sorted, without repeats."""
+    for name in names:
+        if not EVENT_NAME.fullmatch(name):
+            raise ValueError(f"{name!r} is not a valid event name")
+    return sorted(set(names))
+
+
+class SdkConfigUpdate(CamelModel):
+    """
+    PUT /api/v1/projects/{id}/sdk-config (OWNER): the WHOLE config.
+
+    Every field is required: a PUT replaces the config, and "I forgot a
+    field" must not silently reset it to its default.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool
+    batch_size: int = Field(ge=1, le=100)
+    # Up to a day. Android's periodic work runs at most every 15 minutes:
+    # a smaller value only applies while the app is open.
+    flush_interval_seconds: int = Field(ge=60, le=86_400)
+    sampling_rate: float = Field(ge=0, le=1)
+    blocked_events: Annotated[list[str], AfterValidator(_event_names)] = Field(max_length=MAX_BLOCKED_EVENTS)
+    session_timeout_seconds: int = Field(ge=60, le=86_400)
+
+    def to_settings(self) -> SdkSettings:
+        return SdkSettings(
+            enabled=self.enabled,
+            batch_size=self.batch_size,
+            flush_interval_seconds=self.flush_interval_seconds,
+            sampling_rate=self.sampling_rate,
+            blocked_events=tuple(self.blocked_events),
+            session_timeout_seconds=self.session_timeout_seconds,
+        )
+
+
+class SdkConfigVersionResponse(SdkConfigResponse):
+    """The dashboard's view of one version: the settings, and who saved them when (null for version 0)."""
+
+    updated_at: UtcDateTime | None
+    updated_by: str | None = Field(description="The name of the member who saved it (null: the defaults, or a removed account).")

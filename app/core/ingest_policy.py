@@ -1,6 +1,9 @@
 """
 A project's INGEST POLICY (Phase 6): its tracking plan and its PII rules,
-remembered by each API process for a short time.
+remembered by each API process for a short time. Phase 7 adds the project's
+SDK config (app/domain/sdk_config.py): ingestion enforces its kill switch
+and blocked events, and GET /v1/config answers from this same cache, so an
+app start costs no query at all most of the time.
 
 Every batch needs them, and they change maybe once a week. Reading them
 from PostgreSQL for every batch would add two queries to the hottest
@@ -27,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.domain.pii import PiiScrubber, rules_from_json
+from app.domain.sdk_config import DEFAULT_SETTINGS, SdkSettings, settings_from_json
 from app.domain.tracking_plan import TrackingPlan, plan_from_rows
 from app.models.enums import TrackingPlanMode
 
@@ -37,6 +41,7 @@ MAX_CACHED_PROJECTS = 10_000
 class IngestPolicy:
     plan: TrackingPlan
     scrubber: PiiScrubber
+    sdk: SdkSettings = DEFAULT_SETTINGS
 
 
 @dataclass(frozen=True)
@@ -50,9 +55,22 @@ _cache: dict[uuid.UUID, _CacheEntry] = {}
 
 async def load_ingest_policy(db: AsyncSession, project_id: uuid.UUID) -> IngestPolicy:
     """From the database: one query, two when a plan is checked."""
+    # LEFT JOIN LATERAL: "the project, and its newest SDK config version if
+    # it has one" in one round trip (the primary key (project_id, version)
+    # finds the newest row by reading the index backwards).
     row = (
         await db.execute(
-            text("SELECT tracking_plan_mode, pii_rules, pii_salt FROM projects WHERE id = :id"),
+            text(
+                """
+                SELECT p.tracking_plan_mode, p.pii_rules, p.pii_salt, c.version, c.settings
+                FROM projects p
+                LEFT JOIN LATERAL (
+                    SELECT version, settings FROM sdk_config_versions
+                    WHERE project_id = p.id ORDER BY version DESC LIMIT 1
+                ) c ON true
+                WHERE p.id = :id
+                """
+            ),
             {"id": project_id},
         )
     ).one()
@@ -68,6 +86,7 @@ async def load_ingest_policy(db: AsyncSession, project_id: uuid.UUID) -> IngestP
     return IngestPolicy(
         plan=plan_from_rows(mode, [(name, properties) for name, properties in rows]),
         scrubber=PiiScrubber(rules_from_json(row.pii_rules), bytes(row.pii_salt)),
+        sdk=settings_from_json(row.settings, row.version or 0),
     )
 
 
@@ -84,7 +103,7 @@ async def get_ingest_policy(db: AsyncSession, project_id: uuid.UUID) -> IngestPo
 
 
 def forget_policy(project_id: uuid.UUID) -> None:
-    """After a change through this process: its next batch reads the new policy."""
+    """After a change through this process (plan, PII rules, SDK config): its next batch reads the new policy."""
     _cache.pop(project_id, None)
 
 

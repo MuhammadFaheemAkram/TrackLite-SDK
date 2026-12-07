@@ -1,0 +1,197 @@
+{
+  "rule": "bucket = first 4 bytes of SHA-256(UTF-8 of the lower-cased, trimmed anonymousId) as an unsigned big-endian 32-bit integer; sampled = bucket < samplingRate * 2^32",
+  "vectors": [
+    {
+      "anonymousId": "e3a1c6f0-9d2b-4f57-a8c4-61b0d7e2f913",
+      "bucket": 49502408,
+      "sampled": {
+        "0.0": false,
+        "0.1": true,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "E3A1C6F0-9D2B-4F57-A8C4-61B0D7E2F913",
+      "bucket": 49502408,
+      "sampled": {
+        "0.0": false,
+        "0.1": true,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "5b0f8a52-7c1e-4b9a-8f3d-2a6c1e9b7d40",
+      "bucket": 235617974,
+      "sampled": {
+        "0.0": false,
+        "0.1": true,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "c8d2f1a4-3b6e-4e09-9a75-0f4e2d1c8b36",
+      "bucket": 1861336380,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "eaf1fa5a-5c9b-59fc-abbd-c6799236ddb0",
+      "bucket": 610645879,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "c8c00087-8079-5584-ada8-d9ad3dafadd8",
+      "bucket": 3562125362,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": false,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "902487dd-d9df-5527-84cd-0bdb35566e3d",
+      "bucket": 311628129,
+      "sampled": {
+        "0.0": false,
+        "0.1": true,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "7cf1b879-0e0a-537d-9d18-ec38fa5d2253",
+      "bucket": 1413296969,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "6464f282-909d-5d19-b189-9d9a44b00d4c",
+      "bucket": 3801272169,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": false,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "248d42b6-1821-54e6-9e58-6ceb191e5229",
+      "bucket": 612388915,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "7275ce65-34ec-535c-838a-e0905e76e809",
+      "bucket": 2796235409,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": false,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "31916979-891c-561b-93c5-f7c4dba22787",
+      "bucket": 394790622,
+      "sampled": {
+        "0.0": false,
+        "0.1": true,
+        "0.25": true,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "3e6e1fc6-cd28-5337-9f98-8332e76bc436",
+      "bucket": 2919975857,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": false,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "8c78cee0-29f7-57c5-9eea-fa5c7de2c34f",
+      "bucket": 1474619945,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "7c22ba65-5259-590d-b019-704f3c83f0be",
+      "bucket": 4030967511,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": false,
+        "0.9": false,
+        "1.0": true
+      }
+    },
+    {
+      "anonymousId": "7e58a2a0-4e9b-55f8-b460-adee82ede05e",
+      "bucket": 1200515056,
+      "sampled": {
+        "0.0": false,
+        "0.1": false,
+        "0.25": false,
+        "0.5": true,
+        "0.9": true,
+        "1.0": true
+      }
+    }
+  ]
+}

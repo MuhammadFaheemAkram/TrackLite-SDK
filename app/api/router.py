@@ -10,7 +10,7 @@ New feature later? Add its router file and one include_router line here.
 from fastapi import APIRouter
 
 from app.api.openapi_errors import errors
-from app.api.routes import auth, data_requests, governance, insights, live, me, people, projects, sdk
+from app.api.routes import auth, data_requests, governance, insights, live, me, people, projects, sdk, sdk_control
 
 # The errors each group of routes can return, documented in /openapi.json
 # (app/api/openapi_errors.py). Route-specific ones (409, 429) are declared
@@ -28,6 +28,7 @@ dashboard_router.include_router(insights.router, responses=DASHBOARD)
 dashboard_router.include_router(live.router, responses=DASHBOARD)
 dashboard_router.include_router(governance.router, responses=DASHBOARD)
 dashboard_router.include_router(data_requests.router, responses=DASHBOARD)
+dashboard_router.include_router(sdk_control.router, responses=DASHBOARD)
 
 sdk_router = APIRouter()
 sdk_router.include_router(sdk.router)

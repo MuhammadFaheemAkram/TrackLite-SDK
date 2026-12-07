@@ -6,7 +6,16 @@ The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjec
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 6 (this version): data lifecycle and governance.**
+**Phase 7 (this version): the SDK control plane and ingestion health.**
+- a **remote SDK config** per project: the kill switch, batch size, flush interval, sampling rate, blocked events, session timeout. Every saved change is a new **version** (with who and when); the SDK reads it from `GET /v1/config` with an ETag; the server also **enforces** the kill switch (`SDK_DISABLED`) and blocked events (`EVENT_BLOCKED`) within 30 s, for old app versions too;
+- **sampling per install**: one shared rule (SHA-256 of the lower-cased `anonymousId` against `rate × 2^32`), so a person is in or out with all their events, raising the rate keeps everyone who was in, and Kotlin, Swift and Python agree, checked against shared test vectors;
+- **ingestion health**: accepted / duplicates / rejected by reason, **per SDK version** and per hour, and **data freshness** (how late events arrive, as a histogram: "95 % within 1 h"), from per-minute counters, plus the live "last event received";
+- **key rotation in one call**: a new key, and the old one keeps working until its `expiresAt` (7 days by default), then answers **401** with a message saying it expired; `lastRefusedAt` shows that old app versions still send it; refused keys are cached so they cost one lookup a minute;
+- a **volume alert**: every hour the worker compares the last hours with the same hours a week earlier and records an alert (and a log line) when one fell by more than half, never on minutes still waiting in Redis, never for a switched-off project;
+- a test that an SDK knowing only Phase 1's fields reads today's config, and a contract file with made-up future fields for the SDKs' tests;
+- measured on 11.8M ingest stats rows: the week-long health screen went from ~670 ms to 84 ms once the planner was told the disk is an SSD; the volume alert checks 1,001 projects in 167 ms.
+
+**Phase 6: data lifecycle and governance.**
 - a **tracking plan** per project (events, property types, required properties) in mode OFF, FLAG (stored and counted) or BLOCK (rejected with `PLAN_VIOLATION`; unplanned properties removed); violations counted in Redis and copied every minute, with a report per event, kind and property;
 - **PII rules** applied before anything is stored or published: keys matching `*email*`, `*phone*` are HASHED (an HMAC with the project's own secret, so values still match and count), `*password*`, `*token*`, `*secret*` are DROPPED; the owner edits the list;
 - **retention**: raw events kept 35–400 days per project (default 90). Every closed day is written to a gzipped NDJSON **archive** first (sha256, downloadable by the owner); days past every project's retention are **dropped** as whole partitions (`DETACH … CONCURRENTLY`), days past one project's are DELETEd; the rollups stay, so the charts keep their history;
@@ -84,6 +93,17 @@ Even so, the server stores only `SHA-256(key)` (like refresh tokens), so a stole
 4. POST /api/v1/projects/{id}/keys/{A}/revoke -> old versions get 401 and stop
 ```
 
+Phase 7 does steps 1 and 4 in one call, so step 4 can't be forgotten:
+
+```text
+POST /api/v1/projects/{id}/keys/{A}/rotate  {"name": "Android 2.4", "expiresInHours": 168}
+    -> newKey (B, shown once) + oldKey (A, expiresAt = in 7 days)
+until expiresAt   A and B both work
+after it          A gets 401 INVALID_WRITE_KEY: "This write key expired after a key rotation. ..."
+                  A's lastRefusedAt: old app versions are still out there
+expiresInHours 0  A is revoked at once (a leaked key)
+```
+
 ---
 
 ## Quick Start
@@ -138,7 +158,7 @@ python3 -c "import secrets; print('tl_live_' + secrets.token_urlsafe(24))"
 .venv/bin/uvicorn app.main:app --port 8012
 ```
 
-The worker (a second terminal): partition maintenance, the ingest counters, people and sessions (Phase 3), the rollups (Phase 4), and (Phase 6) the violation counts, data requests and the hourly retention job.
+The worker (a second terminal): partition maintenance, the ingest counters, people and sessions (Phase 3), the rollups (Phase 4), (Phase 6) the violation counts, data requests and the hourly retention job, and (Phase 7) the hourly volume alert and the daily prune of old ingest stats.
 
 ```bash
 .venv/bin/arq app.jobs.worker.WorkerSettings
@@ -166,7 +186,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-454 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+505 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
 
 **Measure ingestion** (the API running; see the script's docstring for the rate limit):
 
@@ -192,6 +212,12 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/python -m scripts.measure_retention
 ```
 
+**Measure Phase 7**: sampling, refused keys, `GET /v1/config` with and without the policy cache, the health screen and the volume alert on ~12M ingest_stats rows (the TEST database and Redis db 10; ~2 GB, a few minutes):
+
+```bash
+.venv/bin/python -m scripts.measure_health
+```
+
 **Measure funnels and retention on 10M events** (after `measure_rollups --keep`, which leaves its data in the test database):
 
 ```bash
@@ -204,7 +230,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 
 ---
 
-## API (Phases 1–6)
+## API (Phases 1–7)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -220,9 +246,10 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `POST /projects` | you | create one: you're OWNER; the answer holds its first write key **once** |
 | `GET /projects/{id}` | member | one project |
 | `PATCH /projects/{id}` | OWNER | name, time zone, `retentionDays` (35–400, Phase 6) |
-| `GET /projects/{id}/keys` | OWNER | keys without secrets (prefix, last used, revoked) |
+| `GET /projects/{id}/keys` | OWNER | keys without secrets (prefix, last used, revoked; Phase 7: `expiresAt`, `lastRefusedAt`) |
 | `POST /projects/{id}/keys` | OWNER | a new key, shown once (**409 KEY_LIMIT** with 2 active) |
 | `POST /projects/{id}/keys/{keyId}/revoke` | OWNER | stop a key (idempotent) |
+| `POST /projects/{id}/keys/{keyId}/rotate` | OWNER | Phase 7: `{"name", "expiresInHours": 168}` → **201** `newKey` (shown once) + `oldKey` with `expiresAt` (0 = revoke now). **409 KEY_LIMIT** / **KEY_NOT_ACTIVE** |
 | `GET /projects/{id}/members` | member | who's in it |
 | `POST /projects/{id}/members` | OWNER | add an account by email (**422 USER_NOT_FOUND**, **409 ALREADY_MEMBER**) |
 | `PATCH /projects/{id}/members/{userId}` | OWNER | change a role (**422 LAST_OWNER**) |
@@ -247,6 +274,9 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `POST /projects/{id}/data-requests` | OWNER | `{"kind": "EXPORT"\|"DELETE", "userId"\|"anonymousId"}` → **202** PENDING (**409 TOO_MANY_OPEN_REQUESTS** at 20) |
 | `GET /projects/{id}/data-requests` · `/{rid}` | OWNER | status PENDING → RUNNING → DONE / FAILED, `people`, `events`, `archivedEvents`, `subjectHash` |
 | `GET /projects/{id}/data-requests/{rid}/file` | OWNER | an EXPORT's `.ndjson.gz` for 7 days (**409 NOT_READY**, **410 GONE**) |
+| `GET /projects/{id}/sdk-config` · `PUT` | member · OWNER | Phase 7: the remote SDK config (every field required in a PUT) with `version`, `updatedAt`, `updatedBy`; the same settings again = no new version |
+| `GET /projects/{id}/sdk-config/history` | member | the last 50 versions, newest first |
+| `GET /projects/{id}/ingestion-health` | member | `?hours=24` (1–168): `totals`, `bySdk` (per SDK version, with `rejectedByCode`, `lastSeenAt`), `hourly`, `freshness` (lateness buckets, `medianWithin`, `p95Within`, `lastEventReceivedAt`), `volumeAlerts` (7 days) |
 
 A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action. Pages: pass `nextCursor` back as `?cursor=`; a cursor that isn't ours is a **422**. Insights ranges are whole local days (`?from=2026-11-06&to=2026-12-05`, both included); a backwards or too long range is **422 INVALID_RANGE**.
 
@@ -254,12 +284,12 @@ A stranger gets **404** for every project route (the project might as well not e
 
 | Method + path | What |
 | --- | --- |
-| `GET /v1/config` | the SDK's server-side settings. `ETag` + `Cache-Control: private, max-age=300`; `If-None-Match` → **304**. **401 INVALID_WRITE_KEY** for a missing, unknown or revoked key |
-| `POST /v1/batch` | up to 100 events (gzip welcome). **200** with one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code; Phase 6: `PLAN_VIOLATION` in BLOCK mode). PII rules apply before storing. **413** too big / too many, **415** encoding, **422** envelope, **429** rate limited (`Retry-After`). The full contract: [docs/SDK_CONTRACT.md](docs/SDK_CONTRACT.md) |
+| `GET /v1/config` | the project's SDK config (Phase 7: editable, `version`). `ETag` + `Cache-Control: private, max-age=300`; `If-None-Match` → **304**. **401 INVALID_WRITE_KEY** for a missing, unknown, revoked or expired key |
+| `POST /v1/batch` | up to 100 events (gzip welcome). **200** with one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code; Phase 6: `PLAN_VIOLATION` in BLOCK mode; Phase 7: `SDK_DISABLED`, `EVENT_BLOCKED`). PII rules apply before storing. **413** too big / too many, **415** encoding, **422** envelope, **429** rate limited (`Retry-After`). The full contract: [docs/SDK_CONTRACT.md](docs/SDK_CONTRACT.md) |
 
 ```json
 {"enabled": true, "batchSize": 20, "flushIntervalSeconds": 900, "samplingRate": 1.0,
- "blockedEvents": [], "sessionTimeoutSeconds": 1800}
+ "blockedEvents": [], "sessionTimeoutSeconds": 1800, "version": 0}
 ```
 
 **Every error** has one shape: `{"detail": "...", "code": "NOT_FOUND", "requestId": "..."}` (+ `errors` for validation).
@@ -281,8 +311,9 @@ app/
       people.py              people, their timelines and sessions
       insights.py            charts (Phase 4), funnel and retention (Phase 5)
       live.py                GET events/live, the SSE stream (closes its DB session first)
-      governance.py          NEW: tracking plan, violations, PII rules, archives
-      data_requests.py       NEW: EXPORT / DELETE requests and the export file
+      governance.py          tracking plan, violations, PII rules, archives
+      data_requests.py       EXPORT / DELETE requests and the export file
+      sdk_control.py         NEW: the SDK config (versions, history), ingestion health
       sdk.py                 GET /v1/config, POST /v1/batch
       health.py              /health, /ready
   core/
@@ -293,7 +324,7 @@ app/
     token_bucket.py          the per-key token bucket (a Lua script in Redis), fail open
     redis_client.py          one Redis client per process, short timeouts
     live_hub.py              one pub/sub connection per process, a bounded queue per viewer
-    ingest_policy.py         NEW: each project's plan + PII rules, cached 30 s per process
+    ingest_policy.py         each project's plan + PII rules + (Phase 7) SDK config, cached 30 s per process
     http_cache.py            ETag from content, If-None-Match, 304
     cursors.py               opaque keyset-pagination cursors
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
@@ -302,14 +333,15 @@ app/
     logging.py middleware.py request ids, one log line per request
     clock.py db_errors.py    the injectable clock; which constraint failed
   domain/
-    sdk_config.py            the default SDK settings (pure, no database)
+    sdk_config.py            the SDK settings, defaults + stored, the sampling rule (pure)
+    ingestion_health.py      NEW: lateness buckets, percentiles, the volume rule (pure)
     events.py                the rules for one event + clock-skew correction (pure)
     identity.py              the identity rules: who is the same person (pure)
     sessions.py              the 30-minute gap rule, the tests' reference (pure)
     funnels.py               the funnel rule, every start tried (pure; the tests' reference)
-    tracking_plan.py         NEW: checking one event against the plan (pure)
-    pii.py                   NEW: the PII rules: match keys, HMAC values (pure)
-  jobs/                      the arq worker and its seven cron jobs
+    tracking_plan.py         checking one event against the plan (pure)
+    pii.py                   the PII rules: match keys, HMAC values (pure)
+  jobs/                      the arq worker and its nine cron jobs
   models/                    users, refresh_tokens, rate_limit_counters,
                              projects, project_members, write_keys,
                              events (partitioned by day), event_contexts, ingest_stats,
@@ -317,7 +349,8 @@ app/
                              rollup_hourly, rollup_daily_people, rollup_daily_event_people,
                              rollup_rebuilds (Phase 4),
                              tracking_plan_events, schema_violations,
-                             event_archives, data_requests (Phase 6)
+                             event_archives, data_requests (Phase 6),
+                             sdk_config_versions, volume_alerts (Phase 7)
   schemas/                   request / response shapes (camelCase JSON)
   services/
     project_access.py        THE access check: 404 strangers, 403 low role, lock option
@@ -327,7 +360,7 @@ app/
     auth_service.py me_service.py
     ingest_service.py        a batch from JSON to rows: dedupe, contexts, the missing-partition retry
     partitions.py            daily partitions, CREATE + ATTACH under an advisory lock
-    ingest_stats.py          per-minute counters, Redis -> PostgreSQL
+    ingest_stats.py          per-minute counters per SDK version + lateness, Redis -> PostgreSQL
     derive_service.py        the worker job: events -> people, installs, sessions (watermark, chunks)
     people_service.py        reading people, timelines and sessions
     rollup_service.py        the worker job: events -> rollups (one SQL statement per window)
@@ -336,19 +369,24 @@ app/
     funnel_service.py        the funnel in one SQL statement (one window function per step)
     retention_service.py     cohorts and returns, from the rollups
     live_events.py           PUBLISH after ingest (quiet when nobody listens), the SSE generator
-    plan_violations.py       NEW: violation counts, Redis -> schema_violations (like the ingest stats)
-    governance_service.py    NEW: the plan, the rules, the retention status
-    archive_service.py       NEW: the hourly job: archive closed days, DROP / DELETE past retention
-    data_request_service.py  NEW: EXPORT / DELETE of one person; the worker side (SKIP LOCKED, retries)
-alembic/versions/            five migrations
+    plan_violations.py       violation counts, Redis -> schema_violations (like the ingest stats)
+    governance_service.py    the plan, the rules, the retention status
+    archive_service.py       the hourly job: archive closed days, DROP / DELETE past retention
+    data_request_service.py  EXPORT / DELETE of one person; the worker side (SKIP LOCKED, retries)
+    sdk_config_service.py    NEW: the SDK config's versions (the next number under a lock)
+    ingestion_health_service.py NEW: the health screen, four grouped queries on ingest_stats
+    volume_alerts.py         NEW: the hourly volume alert, the daily prune
+alembic/versions/            six migrations
 scripts/seed_demo_data.py    the demo accounts, project, key (and partitions)
 scripts/measure_ingest.py    events per second for 1, 20 and 100 events per request
 scripts/measure_derive.py    the people-and-sessions job on a hard mix (test database)
 scripts/measure_rollups.py   raw events vs rollups on 10M events, HyperLogLog's error
 scripts/measure_funnels.py   funnels and retention on the same 10M events
-scripts/measure_retention.py NEW: the policy's cost, archiving, DELETE vs DROP, data requests (10M)
-tests/                       454 tests (conftest.py explains the fixtures)
-tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send
+scripts/measure_retention.py the policy's cost, archiving, DELETE vs DROP, data requests (10M)
+scripts/measure_health.py    NEW: sampling, refused keys, /v1/config, health + alert on ~12M stats rows
+tests/                       505 tests (conftest.py explains the fixtures)
+tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send; (Phase 7) a config
+                             answer with future fields, the sampling test vectors
 ```
 
 ---
@@ -366,12 +404,16 @@ SDK:  GET /v1/config
      a. shape check: "tl_live_" + 20-64 URL-safe characters    (garbage never reaches the database)
      b. SHA-256 of the key
      c. in the cache and not expired?  -> done, NO query        (most requests)
-     d. else SELECT id, project_id, last_used_at FROM write_keys
-             WHERE key_hash = $1 AND revoked_at IS NULL           (one index lookup)
+     d. else SELECT id, project_id, last_used_at, revoked_at, expires_at, … FROM write_keys
+             WHERE key_hash = $1                                  (one index lookup)
         none -> 401 INVALID_WRITE_KEY
+        revoked / expired (Phase 7) -> remember the REFUSAL for 60 s, touch last_refused_at,
+             401 INVALID_WRITE_KEY "This write key was revoked / expired after a key rotation…"
      e. last_used_at older than an hour? -> UPDATE it, COMMIT
-     f. remember it for 60 seconds
-4. routes/sdk.py         builds the config, hashes the JSON into the ETag
+     f. remember it for 60 seconds (a rotated key: only until its expiresAt)
+4. routes/sdk.py         the project's config from the policy cache (Phase 7: 30 s per process;
+                         a miss is ONE query: the project + its newest config version),
+                         hashes the JSON into the ETag
      matches If-None-Match? -> 304, no body
      else                   -> 200 + ETag + Cache-Control: private, max-age=300
 5. middleware.py         adds X-Request-ID, logs "GET /v1/config 304 0.3ms"
@@ -547,6 +589,54 @@ worker, every minute at :25                                  app/services/data_r
   COMMIT
 ```
 
+## One Key Rotation, Start to Finish
+
+```text
+day 0   POST /keys/{A}/rotate {"expiresInHours": 168}
+          lock the project row -> A active? -> fewer than 2 active? -> A.expires_at = day 7, key B created
+          COMMIT -> forget A in this process's cache (re-read at its next request, cached only until day 7)
+day 0-7 apps with A and apps with B both send; A's lastUsedAt keeps moving while old versions are out there
+day 7   A's cache entry ends exactly at expires_at -> SELECT -> expired
+          -> 401 INVALID_WRITE_KEY "This write key expired after a key rotation. Ship the app with the project's current write key."
+          -> last_refused_at = now (at most hourly), the refusal cached 60 s
+          (100,000 old installs still trying: ONE lookup per minute per API process)
+later   GET /keys: A active false, lastRefusedAt still moving = old versions still out there
+```
+
+---
+
+## One Hour of the Volume Alert
+
+```text
+12:05:30  the worker: check 09:00, 10:00, 11:00 (the last 3 complete hours)
+          any of their minutes still pending in Redis?  -> skip that hour this run
+          ONE query: accepted per (project, hour) for those hours AND the same hours 7 days earlier
+            (the index on ingest_stats.minute; every project at once)
+          per project and hour: last week >= 100 and this week < 50 % of it?  (no row this week = 0)
+          kill switch off for that project?  -> expected, skip
+          INSERT INTO volume_alerts ... ON CONFLICT (project, hour) DO NOTHING RETURNING id
+            new row  -> WARNING "Volume alert: project … stored 180 events in 2026-12-07 11:00 UTC, 2400 … (-92.5 %)"
+            old row  -> nothing (checked again, never reported twice)
+```
+
+---
+
+## Design Decisions (Phase 7)
+
+- **Versions are rows, not updates.** Each saved config is version N + 1 (taken under the project's lock); the history is free, and "no change" makes no version, so no ETag changes and no phone downloads anything.
+- **Defaults + stored.** A version row keeps the settings it was saved with; reading lays them over today's defaults, so a setting added later needs no data migration.
+- **Every field in a PUT.** It replaces the config. A forgotten field must not quietly reset the batch size.
+- **The server enforces the kill switch and blocked events.** SDKs that read the config apply them themselves; apps built before that never will. Ingestion answers `SDK_DISABLED` / `EVENT_BLOCKED` within 30 s, as normal REJECTED results, so nothing retries. Sampling stays on the phone.
+- **Sampling per install, by hash.** Per event would cut journeys in half. `bucket < rate × 2^32` on a lower-cased id is the same on Kotlin, Swift and Python, keeps installs in when the rate rises, and the SDKs test against shared vectors.
+- **The config shares the policy cache.** One query (with `LEFT JOIN LATERAL` to the newest version) every 30 s per project per process, for both `GET /v1/config` and ingestion.
+- **Per SDK version, per minute.** `ingest_stats` gained the SDK in its key: "is the new release sending?" and "which version sends broken events?" become one GROUP BY. Old rows and in-flight old Redis keys read as SDK `''`.
+- **Lateness as a histogram.** 8 counters per minute add up over any window; a p95 per minute couldn't be combined into a p95 per week. Measured from the CORRECTED time, so a phone with a wrong clock isn't "late".
+- **One 401 code, a better message for real keys.** Revoked and expired keys say so (only their holder can see it); made-up keys get the general message. SDKs still stop on the code.
+- **Refusals cached, but only for keys that exist.** Old installs hammer a revoked key for weeks; random keys can't fill the cache.
+- **The rotation limit counts expiring keys.** "At most 2 active" stays true at every moment; a key can't be kept alive by rotating around the limit.
+- **Week over week, with a floor.** Daily and weekly rhythms make "yesterday" a bad baseline; small hours are noise. Exactly half is not an alert, and minutes still in Redis are never judged.
+- **An alert is a row and a log line.** Idempotent per (project, hour); the email or chat message is a later layer on top of it.
+
 ## Design Decisions (Phase 6)
 
 - **PII first, then the plan.** A hashed email is what gets stored, so it's what the plan checks; a dropped key was never "sent". Both run before the INSERT and before the live view's PUBLISH: nothing unscrubbed reaches PostgreSQL, Redis or a dashboard.
@@ -682,3 +772,11 @@ worker, every minute at :25                                  app/services/data_r
 28. In `archive_service.py`, find why a day is "closed" only after 32 days. What could go wrong with an archive written on day 30?
 29. Run `python -m scripts.measure_retention --events 1000000` and compare DELETE and DROP for one day: time, WAL written, disk before and after. Why doesn't the table get smaller after the DELETE?
 30. On paper: Sara used her phone anonymously, logged in, then used a tablet anonymously and logged in there; Omar once logged in on her tablet. A DELETE for `{"anonymousId": "<her tablet>"}`: which events go, and which stay? Check with `tests/test_data_requests.py`.
+
+**Phase 7:**
+
+31. In Swagger, PUT the demo project's SDK config with `"blockedEvents": ["debug_tap"]`, then call `GET /v1/config` twice: the second time with the first answer's `ETag` in `If-None-Match`. Send a batch with a `debug_tap` event: which code comes back, and what would happen with an SDK built before Phase 7?
+32. With `python -c "from app.domain.sdk_config import install_is_sampled as s; print(s('E3A1C6F0-9D2B-4F57-A8C4-61B0D7E2F913', 0.25))"`, check one line of `tests/fixtures/contract/sampling_vectors.json`. Why must the rule lower-case the id?
+33. Rotate a key of a test project with `"expiresInHours": 1`. Which answers does `GET /keys` show for both keys now, and after an hour? Where does the server make sure the old key stops at the expiry and not up to a minute later?
+34. In `ingest_service.py`, why is lateness measured from `event.ts` and not `event.client_ts`? Which test fails if you change it?
+35. Read `volume_alerts.py`: what would happen without the "still pending in Redis" check if the worker was down from 11:50 to 12:04?

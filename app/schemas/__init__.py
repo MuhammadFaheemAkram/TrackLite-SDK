@@ -25,6 +25,8 @@ from app.schemas.projects import (
     WriteKeyCreate,
     WriteKeyCreated,
     WriteKeyResponse,
+    WriteKeyRotate,
+    WriteKeyRotation,
 )
 from app.schemas.sdk import SdkConfigResponse
 
@@ -62,4 +64,6 @@ __all__ = [
     "WriteKeyCreate",
     "WriteKeyCreated",
     "WriteKeyResponse",
+    "WriteKeyRotate",
+    "WriteKeyRotation",
 ]

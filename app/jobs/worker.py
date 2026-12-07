@@ -15,6 +15,8 @@ The jobs are CRON jobs (app/jobs/maintenance_jobs.py):
     run_data_requests            every minute (at :25), Phase 6
     apply_retention              every hour (at :20 past), Phase 6; up to an
                                  hour per run (the first run archives the backlog)
+    check_volume_alerts          every hour (at :05:30), Phase 7
+    prune_ingest_stats           00:35 UTC every day, Phase 7
 
 CRON IN ARQ: `cron(function, minute=5, hour=0)` runs at 00:05. Each run's
 job id comes from its scheduled time, so two worker processes still run it
@@ -46,7 +48,9 @@ from app.jobs.maintenance_jobs import (
     derive_people_and_sessions,
     ensure_event_partitions,
     flush_ingest_stats,
+    check_volume_alerts,
     flush_plan_violations,
+    prune_ingest_stats,
     run_data_requests,
 )
 
@@ -90,6 +94,10 @@ class WorkerSettings:
         # The first run archives every closed day there is: allow it an hour.
         # (Each finished day is kept: a run that is cut off resumes there.)
         cron(apply_retention, minute=20, second=0, timeout=60 * 60),
+        # Phase 7. At :05, when the last hour's final minutes are in PostgreSQL
+        # (copied 2-3 minutes after each minute ends).
+        cron(check_volume_alerts, minute=5, second=30),
+        cron(prune_ingest_stats, hour=0, minute=35, second=0, timeout=10 * 60),
     ]
     on_startup = startup
     on_shutdown = shutdown

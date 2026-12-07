@@ -15,6 +15,7 @@ from app.models.person import Identity, Person
 from app.models.project import Project, ProjectMember
 from app.models.rate_limit import RateLimitCounter
 from app.models.refresh_token import RefreshToken
+from app.models.sdk_control import SdkConfigVersion, VolumeAlert
 from app.models.rollups import RollupDailyEventPeople, RollupDailyPeople, RollupHourly, RollupRebuild
 from app.models.user import User
 from app.models.watermark import Watermark
@@ -38,6 +39,8 @@ __all__ = [
     "ProjectRole",
     "RateLimitCounter",
     "RefreshToken",
+    "SdkConfigVersion",
+    "VolumeAlert",
     "RollupDailyEventPeople",
     "RollupDailyPeople",
     "RollupHourly",

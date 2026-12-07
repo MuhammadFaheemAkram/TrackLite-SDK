@@ -14,6 +14,10 @@ The worker's CRON jobs:
                                  and expired export files
     apply_retention              every hour (Phase 6): archive closed days, drop /
                                  delete the days past each project's retention
+    check_volume_alerts          every hour at :05 (Phase 7): events fell by more
+                                 than half vs the same hour last week -> an alert
+    prune_ingest_stats           every day at 00:35 (Phase 7): old per-minute stats
+                                 and alerts
 
 All are safe to run twice, or on two workers at once:
   - partitions: an advisory lock, then "create only what's missing";
@@ -24,7 +28,9 @@ All are safe to run twice, or on two workers at once:
   - violations: totals overwritten, like the stats;
   - data requests: FOR UPDATE SKIP LOCKED (each worker takes a different one);
   - retention: a TRY lock, a watermark of archived days, files written
-    under a temporary name and renamed.
+    under a temporary name and renamed;
+  - volume alerts: UNIQUE per (project, hour), inserted ON CONFLICT DO NOTHING;
+  - pruning: a DELETE by age (twice deletes nothing more).
 That's the rule for every scheduled job: a crash, a retry or a second
 worker must never double anything.
 """
@@ -37,6 +43,7 @@ from app.services.archive_service import apply_retention as retention
 from app.services.data_request_service import run_data_requests as run_requests
 from app.services.derive_service import derive_people_and_sessions as derive
 from app.services.ingest_stats import flush_settled_minutes
+from app.services.volume_alerts import check_volume, prune_health_data
 from app.services.rollup_service import build_rollups as build
 from app.services.partitions import ensure_partitions
 from app.services.plan_violations import flush_violations
@@ -138,3 +145,19 @@ async def apply_retention(ctx: dict) -> int:
             report.seconds,
         )
     return report.archived_files
+
+
+async def check_volume_alerts(ctx: dict) -> int:
+    async with ctx["sessions"]() as session:
+        report = await check_volume(session, get_redis(), clock.utc_now())
+    if report.hours_skipped:
+        logger.info("Volume alerts: %d hour(s) still being copied from Redis, checked next run", report.hours_skipped)
+    return report.new_alerts
+
+
+async def prune_ingest_stats(ctx: dict) -> int:
+    async with ctx["sessions"]() as session:
+        report = await prune_health_data(session, clock.utc_now())
+    if report.stats_rows or report.alerts:
+        logger.info("Pruned %d ingest stats row(s) and %d volume alert(s)", report.stats_rows, report.alerts)
+    return report.stats_rows

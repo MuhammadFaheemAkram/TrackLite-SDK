@@ -13,22 +13,52 @@ What the TrackLite SDKs (Android and iOS) send, what they get back, and what the
 
 Every request: `Authorization: Bearer tl_live_…` (the project's write key, from the app's config).
 
-A **401 `INVALID_WRITE_KEY`** is final: the key is wrong or revoked. The SDK stops sending, keeps its queue, and logs one clear message for the developer. Retrying won't help.
+A **401 `INVALID_WRITE_KEY`** is final: the key is wrong, revoked or expired. The SDK stops sending, keeps its queue, and logs one clear message for the developer. Retrying won't help. Log the server's `detail` as it is: since Phase 7 it says when the key was revoked or expired after a rotation ("Ship the app with the project's current write key."), which is the developer's next step.
+
+```json
+{"detail": "This write key expired after a key rotation. Ship the app with the project's current write key.",
+ "code": "INVALID_WRITE_KEY", "requestId": "…"}
+```
+
+**Key rotation (Phase 7).** The owner rotates a key (`POST /api/v1/projects/{id}/keys/{keyId}/rotate`): a new key is created and the old one keeps working until its `expiresAt` (7 days by default). Apps built with the old key get the 401 above from then on. Nothing in the SDK changes; the app ships the new key in its config.
 
 ---
 
 ## `GET /v1/config`
 
-The settings the server wants this project's SDKs to use (Phase 7 makes them editable).
+The settings the server wants this project's SDKs to use. Since Phase 7 the project's owner changes them in the dashboard (`PUT /api/v1/projects/{id}/sdk-config`); each saved change is a new `version`.
 
 ```json
 {"enabled": true, "batchSize": 20, "flushIntervalSeconds": 900, "samplingRate": 1.0,
- "blockedEvents": [], "sessionTimeoutSeconds": 1800}
+ "blockedEvents": [], "sessionTimeoutSeconds": 1800, "version": 0}
 ```
+
+| Field | What the SDK does |
+| --- | --- |
+| `enabled` | `false` = **the kill switch**: stop collecting (track() does nothing), stop sending, and **delete the queue**. Check the config again as usual: `true` later turns it back on. |
+| `batchSize` | Events per `POST /v1/batch` (1–100). |
+| `flushIntervalSeconds` | How often to send in the background (60–86,400). Android's periodic work runs at most every 900 s: smaller values apply while the app is open. |
+| `samplingRate` | 0–1: the share of **installs** that send. Decide per install with the rule below; an install that is out tracks nothing (not even into the queue). |
+| `blockedEvents` | Event names to drop in `track()`, before they are queued (exact, case-sensitive). |
+| `sessionTimeoutSeconds` | Background time after which the next event starts a new session. |
+| `version` | Phase 7: 0 = the defaults, then 1, 2, 3… Log it ("config v7") for support. |
 
 - Store the `ETag` and send it back as `If-None-Match`. **304** = nothing changed (no body).
 - `Cache-Control: private, max-age=300`: don't ask again within 5 minutes.
 - No network or an error: keep using the last stored config (or the defaults).
+- **Ignore fields you don't know.** The server adds fields without a new API version. `tests/fixtures/contract/config_response.json` contains two made-up future fields (`minimumSdkVersion`, `remoteFlags`): decode that exact file in the SDK's tests.
+
+**The sampling rule** (the same on both platforms, to the last install):
+
+```
+bucket  = the first 4 bytes of SHA-256(UTF-8 of the trimmed, LOWER-CASED anonymousId),
+          read as an unsigned big-endian 32-bit integer
+sampled = bucket < samplingRate × 2^32
+```
+
+Lower-cased, because iOS writes UUIDs in capitals. `samplingRate × 2^32` is exact in floating point, so Kotlin's `Double`, Swift's `Double` and Python agree. Raising the rate keeps every install that was in. A new `anonymousId` (`reset()` on logout) is decided again. `tests/fixtures/contract/sampling_vectors.json` lists ids with their buckets and answers at six rates: the SDKs' tests check their copy of the rule against it.
+
+**The server enforces two of them too**, so old app versions and apps that haven't fetched the new config yet follow them as well (within 30 seconds of the change): while `enabled` is `false` every event is `REJECTED` with **`SDK_DISABLED`**, and a name in `blockedEvents` is `REJECTED` with **`EVENT_BLOCKED`**. Sampling is decided only on the phone.
 
 ---
 
@@ -104,6 +134,10 @@ The project's owner can set two rules the server applies to every new event. The
 
 Like every `REJECTED`, `PLAN_VIOLATION` is final: drop the event from the queue. The plan is the app team's own contract; the fix is in the app (or the plan), not in retrying.
 
+### The SDK config (Phase 7): `SDK_DISABLED` and `EVENT_BLOCKED`
+
+Two more final codes, from the project's SDK config (see `GET /v1/config`): **`SDK_DISABLED`** (the kill switch is off: every event of the batch) and **`EVENT_BLOCKED`** (this event name is blocked). An SDK that reads the config never sends such events; older ones get these codes and drop the events like any other `REJECTED`. An event that breaks a basic rule keeps that rule's code (`INVALID_NAME`, `MISSING_IDENTITY`…) even if its name is blocked.
+
 ### The answer: 200 with one result per event
 
 ```json
@@ -166,3 +200,4 @@ The SDKs' public API stays the same (`track(name, Map<String, String>)`). The in
 - Timestamps go out as ISO-8601 strings (iOS: not `JSONEncoder`'s default seconds-since-2001; Android: not epoch milliseconds).
 - `sentAt` is set on every attempt, not when the batch was built.
 - The per-event results drive the queue: `ACCEPTED` / `DUPLICATE` / `REJECTED` all leave it; whole-request errors follow the table above.
+- 7B: `GET /v1/config` with the ETag; the kill switch, blocked events, sampling per install (the rule above, checked against the shared vectors), batch size, flush interval and session timeout from it; unknown fields ignored (checked against `config_response.json`).

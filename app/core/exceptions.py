@@ -123,6 +123,12 @@ class KeyLimitError(ConflictError):
     code = "KEY_LIMIT"
 
 
+class KeyNotActiveError(ConflictError):
+    """409 KEY_NOT_ACTIVE (Phase 7): rotating a key that is already revoked or expired."""
+
+    code = "KEY_NOT_ACTIVE"
+
+
 class AlreadyMemberError(ConflictError):
     """409 ALREADY_MEMBER: that person is in the project already (change their role instead)."""
 

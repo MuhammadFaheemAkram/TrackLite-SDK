@@ -29,6 +29,20 @@ project: a disabled user is refused on the very next request).
 Android analogy: an in-memory LruCache in front of a Room query, with a
 time-to-live.
 
+REFUSED KEYS ARE CACHED TOO (Phase 7)
+After a rotation, the OLD key lives on in every copy of the old app
+version. Thousands of phones keep sending it for weeks, and each request
+used to cost a SELECT that found the key revoked. Now a refused key
+(revoked, or past its rotation expiry) is remembered for the same 60
+seconds: one SELECT per key per process per minute, however many phones.
+Only keys that EXIST are cached this way, so a flood of random made-up keys
+can't fill the cache (those cost one indexed lookup each, as before).
+
+A ROTATED KEY STOPS ON TIME
+A cached key with an `expires_at` is remembered only until that moment
+(at most 60 s), so it is refused from its expiry on, not up to a minute
+later.
+
 THE CLOCK: the cache's expiry reads clock.utc_now() (app/core/clock.py),
 so a test can move the time forward and see an entry expire.
 
@@ -54,7 +68,7 @@ from app.core import clock
 from app.core.config import settings
 from app.core.exceptions import UnauthorizedError
 from app.models.project import Project
-from app.models.write_key import SHOWN_PREFIX_LENGTH, WRITE_KEY_PREFIX, WriteKey
+from app.models.write_key import SHOWN_PREFIX_LENGTH, WRITE_KEY_PREFIX, WriteKey, key_is_active
 
 logger = logging.getLogger(__name__)
 
@@ -71,18 +85,25 @@ MAX_CACHED_KEYS = 10_000
 
 class InvalidWriteKeyError(UnauthorizedError):
     """
-    401 INVALID_WRITE_KEY: missing, malformed, unknown or revoked.
+    401 INVALID_WRITE_KEY: missing, malformed, unknown, revoked or expired.
 
-    ONE answer for all four: telling "unknown" from "revoked" would help
-    someone who is guessing keys. The SDKs treat this code as TERMINAL (stop
-    sending, log a clear message for the developer), never as "retry later":
-    retrying with a wrong key can't start working by itself.
+    ONE code for all of them. The SDKs treat it as TERMINAL (stop sending,
+    keep the queue, log a clear message for the developer), never as "retry
+    later": retrying with a wrong key can't start working by itself.
+
+    Phase 7: the MESSAGE says when a key was revoked or expired, because
+    that's the developer's next step ("ship the new key"). This tells an
+    attacker nothing: to see it, they must already hold a real (old) key,
+    and 192 random bits can't be guessed either way. A key that never
+    existed still gets the general message.
     """
 
     code = "INVALID_WRITE_KEY"
 
 
 INVALID_KEY_MESSAGE = "Missing or invalid write key. Send 'Authorization: Bearer tl_live_…' with an active key of your project."
+REVOKED_KEY_MESSAGE = "This write key was revoked. Ship the app with the project's current write key."
+EXPIRED_KEY_MESSAGE = "This write key expired after a key rotation. Ship the app with the project's current write key."
 
 
 @dataclass(frozen=True)
@@ -99,8 +120,10 @@ class WriteKeyIdentity:
 
 @dataclass(frozen=True)
 class _CacheEntry:
-    identity: WriteKeyIdentity
+    # None = a REFUSED key (revoked or expired): `refusal` says why.
+    identity: WriteKeyIdentity | None
     expires_at: datetime
+    refusal: str = ""
 
 
 _cache: dict[str, _CacheEntry] = {}
@@ -154,35 +177,58 @@ async def authenticate_write_key(db: AsyncSession, plain_key: str | None) -> Wri
 
     cached = _cache.get(key_hash)
     if cached is not None and cached.expires_at > now:
+        if cached.identity is None:
+            raise InvalidWriteKeyError(cached.refusal)
         return cached.identity
 
+    # Revoked and expired keys are read too (Phase 7): to say so, and to
+    # cache the refusal.
     row = (
         await db.execute(
-            select(WriteKey.id, WriteKey.project_id, WriteKey.last_used_at, Project.time_zone)
-            .join(Project, Project.id == WriteKey.project_id)
-            .where(
-                WriteKey.key_hash == key_hash,
-                WriteKey.revoked_at.is_(None),
+            select(
+                WriteKey.id,
+                WriteKey.project_id,
+                WriteKey.last_used_at,
+                WriteKey.last_refused_at,
+                WriteKey.revoked_at,
+                WriteKey.expires_at,
+                Project.time_zone,
             )
+            .join(Project, Project.id == WriteKey.project_id)
+            .where(WriteKey.key_hash == key_hash)
         )
     ).first()
     if row is None:
-        _cache.pop(key_hash, None)  # an expired entry of a key revoked since
+        _cache.pop(key_hash, None)
         raise InvalidWriteKeyError(INVALID_KEY_MESSAGE)
 
-    identity = WriteKeyIdentity(project_id=row.project_id, key_id=row.id, time_zone=row.time_zone)
-    await _touch_last_used(db, row.id, row.last_used_at, now)
+    remember_until = now + timedelta(seconds=settings.write_key_cache_seconds)
+    if not key_is_active(row.revoked_at, row.expires_at, now):
+        refusal = REVOKED_KEY_MESSAGE if row.revoked_at is not None else EXPIRED_KEY_MESSAGE
+        await _touch(db, row.id, WriteKey.last_refused_at, row.last_refused_at, now)
+        _remember(key_hash, _CacheEntry(identity=None, expires_at=remember_until, refusal=refusal))
+        raise InvalidWriteKeyError(refusal)
 
-    if len(_cache) >= MAX_CACHED_KEYS:
-        logger.warning("Write-key cache full (%s entries): starting over.", len(_cache))
-        _cache.clear()
-    _cache[key_hash] = _CacheEntry(identity=identity, expires_at=now + timedelta(seconds=settings.write_key_cache_seconds))
+    identity = WriteKeyIdentity(project_id=row.project_id, key_id=row.id, time_zone=row.time_zone)
+    await _touch(db, row.id, WriteKey.last_used_at, row.last_used_at, now)
+    # A rotated key: remembered only until it expires, so it stops on time.
+    if row.expires_at is not None and row.expires_at < remember_until:
+        remember_until = row.expires_at
+    _remember(key_hash, _CacheEntry(identity=identity, expires_at=remember_until))
     return identity
 
 
-async def _touch_last_used(db: AsyncSession, key_id: uuid.UUID, last_used_at: datetime | None, now: datetime) -> None:
+def _remember(key_hash: str, entry: _CacheEntry) -> None:
+    if len(_cache) >= MAX_CACHED_KEYS:
+        logger.warning("Write-key cache full (%s entries): starting over.", len(_cache))
+        _cache.clear()
+    _cache[key_hash] = entry
+
+
+async def _touch(db: AsyncSession, key_id: uuid.UUID, column, stored: datetime | None, now: datetime) -> None:
     """
-    Record "used now" if the stored value is older than the touch interval.
+    Record "used now" (last_used_at) or "refused now" (last_refused_at) if
+    the stored value is older than the touch interval.
 
     The WHERE repeats the age check, so two processes missing the cache at
     the same moment don't both write: the second UPDATE matches 0 rows.
@@ -190,21 +236,21 @@ async def _touch_last_used(db: AsyncSession, key_id: uuid.UUID, last_used_at: da
     hold this row lock while it inserts events.
     """
     interval = timedelta(seconds=settings.write_key_touch_interval_seconds)
-    if last_used_at is not None and last_used_at > now - interval:
+    if stored is not None and stored > now - interval:
         return
     await db.execute(
         update(WriteKey)
         .where(
             WriteKey.id == key_id,
-            or_(WriteKey.last_used_at.is_(None), WriteKey.last_used_at <= now - interval),
+            or_(column.is_(None), column <= now - interval),
         )
-        .values(last_used_at=now)
+        .values({column.key: now})
     )
     await db.commit()
 
 
 def forget_key(key_hash: str) -> None:
-    """Called when a key is revoked: THIS process stops accepting it at once."""
+    """Called when a key is revoked or rotated: THIS process re-reads it at its next request."""
     _cache.pop(key_hash, None)
 
 

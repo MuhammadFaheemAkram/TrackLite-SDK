@@ -15,18 +15,25 @@ changed, so:
     Cache-Control   private, max-age=300: the SDK may reuse its copy for 5 minutes
                     without asking at all. "private": the answer depends on the
                     key, so a shared proxy must not hand it to another app.
+
+Phase 7: the answer is the project's own config (app/domain/sdk_config.py),
+read through each API process's 30-second policy cache
+(app/core/ingest_policy.py): most app starts cost no query. A change
+reaches the SDKs within 30 s + max-age (5 minutes) + the app's next check;
+the kill switch and blocked events are ALSO enforced by POST /v1/batch,
+within 30 s, for every SDK version.
 """
 
 from fastapi import APIRouter, Request, Response
 
-from app.api.deps import IngestServiceDep, WriteKeyAuth
+from app.api.deps import DbSession, IngestServiceDep, WriteKeyAuth
 from app.api.openapi_errors import errors
 from app.core.config import settings
 from app.core.exceptions import RateLimitedError, TooManyEventsError
 from app.core.http_cache import content_etag, if_none_match_matches, not_modified
 from app.core.request_body import LimitedBodyRoute
 from app.core.token_bucket import take_tokens
-from app.domain.sdk_config import default_sdk_config
+from app.core.ingest_policy import get_ingest_policy
 from app.schemas import BatchRequest, BatchResponse, SdkConfigResponse
 
 router = APIRouter(tags=["SDK"])
@@ -41,7 +48,7 @@ batch_router = APIRouter(tags=["SDK"], route_class=LimitedBodyRoute)
     response_model=SdkConfigResponse,
     responses={**errors(401), 304: {"description": "Not Modified: the If-None-Match ETag is still current. No body."}},
 )
-async def read_sdk_config(request: Request, response: Response, write_key: WriteKeyAuth):
+async def read_sdk_config(request: Request, response: Response, write_key: WriteKeyAuth, db: DbSession):
     """
     The settings this project's SDKs should use. Send the stored ETag as
     **If-None-Match**: **304** (no body) when nothing changed.
@@ -49,8 +56,8 @@ async def read_sdk_config(request: Request, response: Response, write_key: Write
     **401** `INVALID_WRITE_KEY`: missing, unknown or revoked key. The SDK
     should stop and log it for the developer, not retry.
     """
-    # Phase 7: load write_key.project_id's own settings here.
-    config = default_sdk_config()
+    policy = await get_ingest_policy(db, write_key.project_id)
+    config = SdkConfigResponse.of(policy.sdk)
     body = config.model_dump(mode="json", by_alias=True)
     etag = content_etag("cfg", body)
     headers = {

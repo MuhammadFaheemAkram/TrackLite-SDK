@@ -283,3 +283,47 @@ Rewriting an archive without one person's lines parsed every line as JSON. A lin
 
 ### A shared parameter gets ONE type
 `CAST(:day AS date)` and `CAST(:day AS timestamptz)` in one statement: PostgreSQL gives `:day` one type, from the subquery it analyses first (timestamptz). asyncpg then sent a Python `date` as LOCAL midnight, 19:00 UTC the day before on a machine in UTC+5, so the measurement script's `event_date` was one day early for 19 of every 24 rows. It hid in Phase 4 because the neighbouring partitions existed; Phase 6's script created only the days it needed and failed with "no partition". Pass a timezone-aware datetime, and be suspicious of a parameter used twice.
+
+## Phase 7: SDK Control Plane and Ingestion Health
+
+### A remote config is a contract you can't take back
+Every app ever shipped keeps reading `GET /v1/config` for years. So the answer only ever GROWS: a new field (`version`) is fine because every SDK ignores what it doesn't know, and renaming or removing one would need `/v2`. The test that proves it decodes today's answer with a model that knows only Phase 1's six fields, and the contract file carries two made-up future fields that the SDKs' own tests must survive. Android analogy: `ignoreUnknownKeys = true` in kotlinx.serialization is not a convenience, it's the deal.
+
+### Store what was set, read as defaults + stored
+A version row keeps the settings as JSON, and reading it starts from the DEFAULTS and lays the stored values over them. A setting added next year then simply has its default for every project that saved its config before, with no data migration. It's how `prefs[KEY] ?: DEFAULT` already works on Android.
+
+### Append-only versions instead of an UPDATE
+Saving the config never updates a row: it inserts version N + 1. The current one is the newest (`ORDER BY version DESC LIMIT 1` on the primary key), and the older rows are the history ("who switched the kill switch off at 10:02?") for free. The version number is taken under the project's row lock, otherwise two saves read the same N. A save that changes nothing makes no version, so no ETag changes and no phone downloads anything.
+
+### Sample people, not events
+"Keep 10 % of events" cuts every journey into random pieces: a funnel sees step 1 without step 2. Deciding per INSTALL keeps each person whole. The decision must be deterministic (a hash, not `random()`), the same on every platform (lower-case first: iOS writes UUIDs in capitals), and NESTED: `bucket < rate × 2^32` means raising the rate only adds installs. `× 2^32` is exact in floating point, so Kotlin, Swift and Python agree to the last install; shared test vectors prove it.
+
+### Enforce on the server what must hold for old clients
+The kill switch and blocked events reach a 7B SDK at its next config check, and never reach an app built before 7B. The server checks both in ingestion too (within 30 s, through the same policy cache), as normal REJECTED results, so every SDK drops those events instead of retrying. Sampling can't be enforced there (the server can't tell a skipped install from an old SDK), and doesn't need to be.
+
+### Cache the "no" too
+After a rotation the OLD key lives on in every copy of the old app version, and each of their requests used to cost a SELECT that found it revoked. A refused key is now cached for the same 60 s as a good one: one lookup per key per process per minute, however many phones. Only keys that EXIST are cached as refusals, so a flood of made-up keys can't fill the cache.
+
+### A cache entry must not outlive what it caches
+A key with an `expiresAt` is remembered only until that moment, not for the usual 60 s. Otherwise a rotated key would keep working up to a minute past its deadline on every process. The test caches the key one second before the expiry and is refused one second after.
+
+### An error message is part of the product
+"Missing or invalid write key" is the right answer for a guess. For a key that WAS valid, "this key expired after a key rotation: ship the current key" is the developer's next step, and telling them leaks nothing: only someone holding a real key can see it, and 192 random bits can't be guessed either way. Same code (`INVALID_WRITE_KEY`, terminal), better words.
+
+### Histograms add, percentiles don't
+Freshness ("how late do events arrive?") is kept as 8 counters per minute (≤ 1 min, 5 min, … 7 days, older). Two minutes' histograms simply add, so a week is a SUM. A p95 per minute could never be combined into a p95 per week. The price, knowing the p95 only to a bucket ("within 1 hour"), is the precision a health screen needs.
+
+### Compare with the same hour last week
+Analytics traffic has a daily AND a weekly rhythm: Sunday morning is not Saturday morning. A drop is judged against the same hour seven days earlier, only when that hour had enough events to judge (100), and only when "more than half" is gone. A threshold of exactly half is not an alert, and a quiet app's 3 instead of 8 is noise.
+
+### Never alert on data that hasn't arrived
+The counts reach PostgreSQL 2–3 minutes after each minute ends, later if the worker was down. Judging an hour whose minutes still wait in Redis would report a "drop" that's only a delay. The job skips such an hour and checks it next run (it looks at the last 3 hours, and the alert table's UNIQUE (project, hour) keeps it from reporting anything twice).
+
+### A changed primary key is invisible to autogenerate
+`alembic revision --autogenerate` saw the new `sdk_name` / `sdk_version` columns but not that they joined the primary key. The migration drops and re-creates `pk_ingest_stats` by hand, and the downgrade MERGES each minute's per-SDK rows back into one (summing the counts and the rejection codes) before restoring the old key, checked on a throwaway database.
+
+### `rollback()` expires what you loaded
+"Nothing changed, so roll back and return the current config" failed with `MissingGreenlet`: the rollback expired the loaded objects (the user, the version row), and reading one again needed IO outside the async context. The fix was not to roll back at all: build the answer from what's already loaded, and let the request's session end (and release the lock) as usual.
+
+### Tell the planner the disk is an SSD
+The week-long health query (50,000 rows of one project) ran as a parallel scan of the whole 2.9 GB `ingest_stats` table: ~670 ms, and growing with every OTHER project's rows. PostgreSQL's default `random_page_cost = 4` models spinning disks and priced the index path just above the full scan. With 1.1, the usual value for SSDs and every cloud database, it takes the primary key: ~55 ms, growing only with this project's rows. The health service sets it with `SET LOCAL` (this transaction only); Phase 8 sets it server-wide. And a trap in measuring it: the first 5 executions of a prepared statement get custom plans (the full scan), the 6th a generic one (the index). A median of 15 runs looked fine and hid the slow first calls a real user gets on a fresh connection.

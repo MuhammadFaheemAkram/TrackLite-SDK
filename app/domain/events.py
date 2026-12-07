@@ -62,6 +62,11 @@ INVALID_PROPERTIES = "INVALID_PROPERTIES"
 # Phase 6: the project's tracking plan is in BLOCK mode and the event doesn't
 # match it (app/domain/tracking_plan.py). Final, like every rejection.
 PLAN_VIOLATION = "PLAN_VIOLATION"
+# Phase 7: the project's SDK config (app/domain/sdk_config.py). The kill
+# switch is off: every event is refused (an SDK that reads the config drops
+# its queue anyway). Or this event NAME is blocked.
+SDK_DISABLED = "SDK_DISABLED"
+EVENT_BLOCKED = "EVENT_BLOCKED"
 
 REJECTION_CODES = (
     INVALID_EVENT,
@@ -73,6 +78,8 @@ REJECTION_CODES = (
     MISSING_IDENTITY,
     INVALID_PROPERTIES,
     PLAN_VIOLATION,
+    SDK_DISABLED,
+    EVENT_BLOCKED,
 )
 
 # --- The limits ----------------------------------------------------------

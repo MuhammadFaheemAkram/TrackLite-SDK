@@ -30,6 +30,7 @@ async def test_config_with_a_valid_key(user_client):
         "samplingRate": 1.0,
         "blockedEvents": [],
         "sessionTimeoutSeconds": 1800,
+        "version": 0,  # Phase 7: never changed = the defaults
     }
     assert response.headers["Cache-Control"] == "private, max-age=300"
     assert response.headers["ETag"].startswith('"cfg-')
@@ -58,7 +59,7 @@ async def test_the_same_config_has_the_same_etag_for_every_project(user_client):
         assert (await first.get(f"{SDK}/config")).headers["ETag"] == (await second.get(f"{SDK}/config")).headers["ETag"]
 
 
-async def test_bad_keys_all_get_the_same_401(client, user_client):
+async def test_bad_keys_all_get_401_and_only_a_revoked_key_says_so(client, user_client):
     project, key = await create_project(user_client)
     keys = (await user_client.get(f"{API}/projects/{project['id']}/keys")).json()
     revoked_key_id = keys[0]["id"]
@@ -73,15 +74,18 @@ async def test_bad_keys_all_get_the_same_401(client, user_client):
         new_write_key(),  # well-formed but never issued
         key,  # revoked
     ]
-    details = set()
+    details = []
     for candidate in candidates:
         async with sdk_client(candidate) as app:
             response = await app.get(f"{SDK}/config")
         assert response.status_code == 401, candidate
         assert response.json()["code"] == "INVALID_WRITE_KEY"
         assert response.headers["WWW-Authenticate"] == "Bearer"
-        details.add(response.json()["detail"])
-    assert len(details) == 1  # one message: "unknown" and "revoked" look the same
+        details.append(response.json()["detail"])
+    # One message for everything that was never a key of ours...
+    assert len(set(details[:-1])) == 1
+    # ...and Phase 7: a key that WAS one says what happened (only its holder can see it).
+    assert details[-1] == "This write key was revoked. Ship the app with the project's current write key."
 
     async with sdk_client(second) as app:
         assert (await app.get(f"{SDK}/config")).status_code == 200

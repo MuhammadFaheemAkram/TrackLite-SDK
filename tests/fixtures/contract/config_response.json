@@ -1,0 +1,11 @@
+{
+  "enabled": true,
+  "batchSize": 50,
+  "flushIntervalSeconds": 900,
+  "samplingRate": 0.25,
+  "blockedEvents": ["debug_tap", "screen:debug"],
+  "sessionTimeoutSeconds": 1800,
+  "version": 3,
+  "minimumSdkVersion": "2.0.0",
+  "remoteFlags": {"newCheckout": true, "variants": [1, 2, 3]}
+}

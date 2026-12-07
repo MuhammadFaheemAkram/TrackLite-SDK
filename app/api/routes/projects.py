@@ -9,6 +9,7 @@ Projects, their write keys and their members (under /api/v1, login required).
     GET    /projects/{id}/keys                        write keys, without secrets (OWNER)
     POST   /projects/{id}/keys                        a new key, shown ONCE (OWNER; 409 KEY_LIMIT)
     POST   /projects/{id}/keys/{keyId}/revoke         stop a key (OWNER; idempotent)
+    POST   /projects/{id}/keys/{keyId}/rotate         a new key + the old one expires later (OWNER, Phase 7)
 
     GET    /projects/{id}/members                     who's in it (any member)
     POST   /projects/{id}/members                     add an account by email (OWNER)
@@ -42,6 +43,8 @@ from app.schemas import (
     WriteKeyCreate,
     WriteKeyCreated,
     WriteKeyResponse,
+    WriteKeyRotate,
+    WriteKeyRotation,
 )
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
@@ -101,6 +104,27 @@ async def revoke_write_key(project_id: uuid.UUID, key_id: uuid.UUID, service: Wr
     (within a minute on every server: each keeps a short cache). Idempotent.
     """
     return await service.revoke(project_id, key_id)
+
+
+@router.post(
+    "/{project_id}/keys/{key_id}/rotate",
+    response_model=WriteKeyRotation,
+    status_code=status.HTTP_201_CREATED,
+    responses=errors(404, 409),
+)
+async def rotate_write_key(project_id: uuid.UUID, key_id: uuid.UUID, body: WriteKeyRotate, service: WriteKeyServiceDep):
+    """
+    OWNER. Key rotation in one step: a NEW key (`newKey.key`, shown this
+    once) and the OLD key keeps working until `oldKey.expiresAt`
+    (`expiresInHours`, default 168 = 7 days; **0** = stop it now, for a
+    leaked key). Ship the new key in the next app release; after the expiry,
+    apps still sending the old key get **401 INVALID_WRITE_KEY**, and the old
+    key's `lastRefusedAt` shows that they exist.
+
+    **409** `KEY_LIMIT`: two keys are already active (revoke the other one) ·
+    `KEY_NOT_ACTIVE`: this key is already revoked or expired.
+    """
+    return await service.rotate(project_id, key_id, body.name, body.expires_in_hours)
 
 
 # ---------------------------------------------------------------- members

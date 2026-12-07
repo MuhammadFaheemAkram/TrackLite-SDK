@@ -28,6 +28,16 @@ ROTATION, NOT EDITING
 A key never changes. To replace one: create a new key (two may be active at
 the same time), ship it in the next app release, wait until old versions
 fade away, then REVOKE the old one. Revoked rows stay, for the record.
+
+Phase 7 does all of that in one call: POST /keys/{id}/rotate creates the new
+key and gives the old one an `expires_at` (7 days by default). Until then
+both work; after it, the old key is refused exactly like a revoked one,
+without anyone having to remember to revoke it.
+
+    expires_at        when a rotated key stops working (NULL = never)
+    last_refused_at   when an app last sent this key AFTER it was revoked or
+                      expired: "old app versions are still out there"
+                      (written at most once an hour, like last_used_at)
 """
 
 import uuid
@@ -37,6 +47,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import DateTime, ForeignKey, Index, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.core import clock
 from app.models.base import Base, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
@@ -49,6 +60,15 @@ WRITE_KEY_PREFIX = "tl_live_"
 
 # How many characters of the key are kept in clear: the prefix + 4.
 SHOWN_PREFIX_LENGTH = len(WRITE_KEY_PREFIX) + 4
+
+
+def key_is_active(revoked_at: datetime | None, expires_at: datetime | None, now: datetime) -> bool:
+    """THE rule, used by the model and by the SDK's key check (app/core/write_keys.py)."""
+    if revoked_at is not None:
+        return False
+    if expires_at is not None and expires_at <= now:
+        return False
+    return True
 
 
 class WriteKey(UUIDPrimaryKeyMixin, Base):
@@ -70,12 +90,16 @@ class WriteKey(UUIDPrimaryKeyMixin, Base):
     # revoking it. Updated at most once an hour (app/core/write_keys.py).
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Phase 7 (key rotation).
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_refused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     project: Mapped["Project"] = relationship(lazy="raise")
 
     @property
     def is_active(self) -> bool:
-        return self.revoked_at is None
+        """Not revoked, and not past its rotation expiry."""
+        return key_is_active(self.revoked_at, self.expires_at, clock.utc_now())
 
     def __repr__(self) -> str:
         return f"<WriteKey {self.prefix}… active={self.is_active}>"

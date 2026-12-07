@@ -1,7 +1,10 @@
 """
 INGESTION (Phase 2): one POST /v1/batch, from JSON to rows.
 
+    0. Phase 7: the project's kill switch is off -> every event REJECTED
+       (SDK_DISABLED), nothing stored
     1. check each event (app/domain/events.py): ValidEvent or Rejection
+       Phase 7: a name in the SDK config's blockedEvents -> EVENT_BLOCKED
        Phase 6: then the project's PII rules (app/domain/pii.py) and its
        tracking plan (app/domain/tracking_plan.py): personal data removed
        or hashed, BLOCK mode rejects with PLAN_VIOLATION
@@ -11,10 +14,18 @@ INGESTION (Phase 2): one POST /v1/batch, from JSON to rows.
        tomorrow's partitions of each event's day)
     5. the rest: ONE multi-row INSERT ... ON CONFLICT DO NOTHING RETURNING id
     6. COMMIT, then answer: ACCEPTED (returned by the INSERT) or DUPLICATE
-    7. count the batch in Redis (best effort, after the commit), add the
+    7. count the batch in Redis (best effort, after the commit): per SDK
+       version and with how late the events arrived (Phase 7); add the
        accepted events' ids to the live unique counts (Phase 4, HyperLogLog),
        publish them to the live view (Phase 5, Redis pub/sub), and count
        the tracking-plan violations (Phase 6)
+
+WHY THE SERVER ENFORCES THE KILL SWITCH AND BLOCKED EVENTS TOO (Phase 7)
+The SDK applies them itself, but only an SDK that reads GET /v1/config
+(Android/iOS 7B and later), and only after its cached copy expires. Old
+app versions never will. Checking them here makes the owner's decision
+hold within 30 seconds (the policy cache) for every app version. Both are
+REJECTED results, so every SDK drops those events instead of retrying.
 
 The answer is sent only after the COMMIT: a 200 means "safe in PostgreSQL",
 and the SDK may delete its copies. (Phase 8 measures the faster alternative,
@@ -79,7 +90,17 @@ from app.core import clock
 from app.core.config import settings
 from app.core.ingest_policy import IngestPolicy, get_ingest_policy
 from app.core.redis_client import get_redis
-from app.domain.events import PLAN_VIOLATION, Rejection, ValidEvent, clock_offset, echo_id, validate_event
+from app.domain.events import (
+    EVENT_BLOCKED,
+    PLAN_VIOLATION,
+    SDK_DISABLED,
+    Rejection,
+    ValidEvent,
+    clock_offset,
+    echo_id,
+    validate_event,
+)
+from app.domain.ingestion_health import lateness_bucket
 from app.domain.tracking_plan import Violation, ViolationKind
 from app.models import Event, EventContext
 from app.schemas.batch import BatchContext, BatchRequest, BatchResponse, EventResult, EventStatus
@@ -146,6 +167,10 @@ class IngestService:
         max_future = timedelta(hours=settings.max_event_future_hours)
         policy = await get_ingest_policy(self.db, project_id)
 
+        # 0. The kill switch: nothing is checked or stored.
+        if not policy.sdk.enabled:
+            return await self._refuse_all(project_id, batch)
+
         # 1 + 2: check every event, in order. results[i] answers events[i].
         results: list[EventResult | None] = [None] * len(batch.events)
         valid: list[tuple[int, ValidEvent]] = []
@@ -156,6 +181,8 @@ class IngestService:
         blocked: Counter[Violation] = Counter()
         for index, raw in enumerate(batch.events):
             outcome = validate_event(raw, offset, received_at, max_age, max_future)
+            if not isinstance(outcome, Rejection) and outcome.name in policy.sdk.blocked_set:
+                outcome = Rejection(EVENT_BLOCKED, f"{outcome.name!r} is blocked in the project's SDK config")
             if not isinstance(outcome, Rejection) and outcome.id not in ids_in_batch:
                 outcome, violations, is_blocked = apply_policy(policy, outcome)
                 if is_blocked:
@@ -199,11 +226,24 @@ class IngestService:
         rejected = sum(rejected_codes.values())
         duplicates = len(final_results) - accepted - rejected
 
-        # 7: the per-minute counters (never fails the request: see ingest_stats.py).
-        if final_results:
-            await record_batch(get_redis(), project_id, clock.utc_now(), accepted, duplicates, rejected_codes)
         # Only the ACCEPTED ones: a duplicate's id was added (and shown) the first time.
         stored = [event for _, event in valid if event.id in inserted]
+        # 7: the per-minute counters (never fails the request: see ingest_stats.py).
+        if final_results:
+            lateness: Counter[str] = Counter()
+            for event in stored:
+                lateness[lateness_bucket((received_at - event.ts).total_seconds())] += 1
+            await record_batch(
+                get_redis(),
+                project_id,
+                clock.utc_now(),
+                accepted,
+                duplicates,
+                rejected_codes,
+                sdk_name=batch.context.sdk_name,
+                sdk_version=batch.context.sdk_version,
+                lateness=lateness,
+            )
         await record_uniques(get_redis(), project_id, time_zone, stored)
         await publish_events(get_redis(), project_id, stored)
         counted: Counter[Violation] = Counter(blocked)
@@ -212,6 +252,26 @@ class IngestService:
         await record_violations(get_redis(), project_id, received_at, counted, blocked)
 
         return BatchResponse(accepted=accepted, duplicates=duplicates, rejected=rejected, results=final_results)
+
+    async def _refuse_all(self, project_id: uuid.UUID, batch: BatchRequest) -> BatchResponse:
+        """The kill switch is off: every event REJECTED with SDK_DISABLED, still counted for the health screen."""
+        message = "Collection is switched off in the project's SDK config"
+        results = [
+            EventResult(id=echo_id(raw), status=EventStatus.REJECTED, code=SDK_DISABLED, message=message)
+            for raw in batch.events
+        ]
+        if results:
+            await record_batch(
+                get_redis(),
+                project_id,
+                clock.utc_now(),
+                0,
+                0,
+                Counter({SDK_DISABLED: len(results)}),
+                sdk_name=batch.context.sdk_name,
+                sdk_version=batch.context.sdk_version,
+            )
+        return BatchResponse(accepted=0, duplicates=0, rejected=len(results), results=results)
 
     async def _store(
         self,

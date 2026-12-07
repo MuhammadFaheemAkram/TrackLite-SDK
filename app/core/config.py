@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.6.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.7.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -185,6 +185,18 @@ class Settings(BaseSettings):
     # A data request RUNNING this long is taken to be abandoned (a worker that
     # crashed) and is tried again.
     data_request_stale_minutes: int = Field(default=15, ge=1)
+
+    # --- SDK control plane and ingestion health (Phase 7) ---------------------
+    # The volume alert (app/services/volume_alerts.py): an hour whose stored
+    # events fell below this share of the same hour a week earlier...
+    volume_alert_drop_ratio: float = Field(default=0.5, gt=0, lt=1)
+    # ...when that earlier hour had at least this many (below it, a quiet app's
+    # normal ups and downs would raise alerts all night).
+    volume_alert_min_events: int = Field(default=100, ge=1)
+    # The per-minute ingest stats are kept this long (the volume alert needs 8
+    # days; the health screen shows at most 7), the alerts a little longer.
+    ingest_stats_keep_days: int = Field(default=35, ge=8)
+    volume_alerts_keep_days: int = Field(default=90, ge=1)
 
     @model_validator(mode="after")
     def lag_covers_ingest(self) -> "Settings":
