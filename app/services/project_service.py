@@ -12,6 +12,7 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.models import Project, ProjectMember, ProjectRole, User
 from app.schemas import ProjectCreate, ProjectCreated, ProjectResponse, ProjectUpdate
 from app.services.project_access import ProjectAccess
@@ -27,6 +28,7 @@ def as_response(project: Project, role: ProjectRole) -> ProjectResponse:
         id=project.id,
         name=project.name,
         time_zone=project.time_zone,
+        retention_days=project.retention_days,
         role=role,
         created_at=project.created_at,
     )
@@ -57,7 +59,12 @@ class ProjectService:
         project without an owner, or an owner without a key to start with,
         can never exist.
         """
-        project = Project(name=data.name, time_zone=data.time_zone, created_by_id=self.user.id)
+        project = Project(
+            name=data.name,
+            time_zone=data.time_zone,
+            created_by_id=self.user.id,
+            retention_days=settings.default_retention_days,
+        )
         self.db.add(project)
         await self.db.flush()  # project.id and created_at are needed below
         self.db.add(ProjectMember(project_id=project.id, user_id=self.user.id, role=ProjectRole.OWNER))
@@ -80,5 +87,10 @@ class ProjectService:
             # minute. Until then the charts show the old zone's days.
             project.time_zone = data.time_zone
             await request_rebuild(self.db, project.id)
+        if data.retention_days is not None:
+            # Shorter takes effect at the worker's next archive run (hourly):
+            # days past it are archived, then deleted. Longer keeps what's
+            # still there; days already deleted are only in the archives.
+            project.retention_days = data.retention_days
         await self.db.commit()
         return as_response(project, access.role)

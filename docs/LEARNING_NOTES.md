@@ -227,3 +227,59 @@ PUBLISH answers with the number of subscribers it reached. When that's 0, this p
 
 ### An asyncio race needs an `await` between check and act
 Two first viewers of a project: both see "no viewers yet", both SUBSCRIBE, and the second replaces the first's viewer set. In asyncio that only happens if there's an `await` between the check and the write (the SUBSCRIBE is one). The hub's `asyncio.Lock` closes it, and `asyncio.gather` of two subscribes is a test that fails without the lock.
+
+## Phase 6: Data Lifecycle and Governance
+
+### Privacy rules belong before the first write
+Scrubbing "later" means the email sat in PostgreSQL, in the WAL, in backups, in Redis' live channel and on a dashboard first. TrackLite applies the PII rules inside ingestion, before the INSERT and before the PUBLISH. There is no copy of the raw value anywhere to clean up.
+
+### A hash of a guessable value is not anonymous
+`sha256("sara@example.com")` is the same everywhere: hash a list of emails and you get them back. An HMAC keyed with a secret per project (`pii_salt`, 32 random bytes, a different one for every existing project thanks to a volatile server default) keeps the useful part (the same value gives the same hash, so counts and funnels still work) and removes the dangerous one. The data request's `subjectHash` uses the same key for the same reason.
+
+### Normalize before you hash
+"Sara@Example.com " and "sara@example.com" are one person, and without strip + lower they'd be two hashes. Decide the normal form once, in one function.
+
+### A schema for data you don't control
+The app sends whatever its code sends. A tracking plan is the contract, and the modes are a migration path: OFF, then FLAG (store, count what's wrong, show it), then BLOCK once the numbers are clean. BLOCK rejects with a final code, so the SDK drops the event instead of retrying it forever.
+
+### Count where it's cheap, keep where it's queryable
+A buggy release can produce thousands of identical violations a second, all into one row. HINCRBY in Redis takes them without a lock; the worker copies running TOTALS every minute (an overwrite, so running it twice is harmless), and deletes a day's key only 10 minutes after the day ended. The same pattern as Phase 2's ingest stats, reused.
+
+### Archive what can no longer change
+A day is "closed" when ingest can no longer accept an event for it (31 days, plus a day of margin). Before that, an archive could miss a late event. After it, the archive is final, so the job writes each day once and keeps a watermark of how far it got.
+
+### Write to a temporary name, then rename
+A crash halfway through writing leaves `day.ndjson.gz.tmp`, never a half file under the real name. `fsync` before `os.replace`, so the rename never points at data that's still only in memory. gzip's header has a timestamp: `mtime=0` makes the same day give the same bytes (and the same sha256) every time.
+
+### DROP vs DELETE
+DELETE reads every row, marks each one dead, writes WAL for each, and leaves the table its full size until VACUUM. DROP removes a file. Partitioning by day is what makes DROP possible, but only for a day no project still needs; a shorter retention for one project still means a DELETE of its rows (docs/PHASE_6_SUMMARY.md has the numbers).
+
+### DETACH CONCURRENTLY can't run in a transaction
+Plain DETACH locks the parent and every INSERT waits. DETACH ... CONCURRENTLY doesn't, but it runs as two transactions of its own, so it needs an autocommit connection, and it waits for every transaction that might still see the partition (an idle-in-transaction session blocks it for ever: the tests avoid them). If it's interrupted the partition is left "detach pending", and `DETACH PARTITION ... FINALIZE` finishes it.
+
+### A session-level advisory lock for a job that isn't one transaction
+`pg_advisory_xact_lock` ends with the transaction. The retention job is many transactions plus DDL outside any transaction, so it holds `pg_advisory_lock` on one dedicated connection and unlocks in `finally`. If the process dies, the connection closes and the lock goes with it. The first version of my lock test let the session return its connection to the pool WITH the lock still held, and the next test silently skipped: a session lock belongs to a connection, not to a session object.
+
+### Before deleting, prove the copy is complete
+The DELETE must remove exactly the number of events the archive holds, and before a DROP the partition is counted per project. A mismatch stops the job. It "can't happen" by the rules, which is exactly when a check is cheapest to add and most valuable to have.
+
+### Claim early, never late
+`events_kept_from` tells the rollup rebuild which days it can still recount. It is moved BEFORE anything is deleted, under the rollups' lock. Claiming a day gone too early is harmless (the rebuild keeps its old rows); claiming it late would let a rebuild delete rows it can't recount.
+
+### Erasure is about a person, not an id
+"Delete user-42" means the person: every install, every anonymous history merged into them, their sessions and rollup rows, and their lines in the archives. It also means NOT deleting another user's events on their shared tablet. The identity graph from Phase 3 answers both, read backwards.
+
+### Aggregates without a person can stay
+After a DELETE, `rollup_hourly` still says "41 purchases at 14:00" and the HyperLogLog sketches still hold the bits she set. Neither can be traced back to her or have her removed, and neither is personal data. The rows that name her are what go. Write this decision down: someone will ask.
+
+### SKIP LOCKED: a job queue in a table
+`SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1` gives each worker a different row and never makes one wait for another. Without SKIP LOCKED the second worker waits for the first's lock, then finds the row taken. That's correct but slow, and a test can't see it unless it checks the time: mine holds a row locked and demands the worker finish in 5 seconds.
+
+### A retry belongs to the next run
+My first retry loop re-took a failed request immediately and burned all 3 attempts in milliseconds. A disk that's full now is still full a millisecond later. Each run tries a request at most once; the next attempt is a minute away.
+
+### Don't parse what you can rule out
+Rewriting an archive without one person's lines parsed every line as JSON. A line can only be theirs if it contains `"userId":"sara"` or `"anonymousId":"<one of her installs>"` as exact bytes (the writer controls the format), so other lines are copied byte for byte and a file without a match isn't rewritten at all. The check must match the field, not just the value: a property that happens to contain "sara-phone" is not hers.
+
+### A shared parameter gets ONE type
+`CAST(:day AS date)` and `CAST(:day AS timestamptz)` in one statement: PostgreSQL gives `:day` one type, from the subquery it analyses first (timestamptz). asyncpg then sent a Python `date` as LOCAL midnight, 19:00 UTC the day before on a machine in UTC+5, so the measurement script's `event_date` was one day early for 19 of every 24 rows. It hid in Phase 4 because the neighbouring partitions existed; Phase 6's script created only the days it needed and failed with "no partition". Pass a timezone-aware datetime, and be suspicious of a parameter used twice.

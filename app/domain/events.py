@@ -59,6 +59,9 @@ TOO_OLD = "TOO_OLD"
 IN_FUTURE = "IN_FUTURE"
 MISSING_IDENTITY = "MISSING_IDENTITY"  # neither anonymousId nor userId
 INVALID_PROPERTIES = "INVALID_PROPERTIES"
+# Phase 6: the project's tracking plan is in BLOCK mode and the event doesn't
+# match it (app/domain/tracking_plan.py). Final, like every rejection.
+PLAN_VIOLATION = "PLAN_VIOLATION"
 
 REJECTION_CODES = (
     INVALID_EVENT,
@@ -69,6 +72,7 @@ REJECTION_CODES = (
     IN_FUTURE,
     MISSING_IDENTITY,
     INVALID_PROPERTIES,
+    PLAN_VIOLATION,
 )
 
 # --- The limits ----------------------------------------------------------

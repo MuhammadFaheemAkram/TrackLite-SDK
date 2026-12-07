@@ -43,7 +43,7 @@
   - measured on 10M events: counts ×1,600 faster from rollups, unique people ×4–7, DAU/WAU/MAU 16 s → 1.5 s with a sweep, HyperLogLog 0.6 % error.
 
   320 tests. See [PHASE_4_SUMMARY.md](PHASE_4_SUMMARY.md).
-- **Phase 5 built** (2026-12-05), waiting for review:
+- **Phase 5 committed** (`fac8c5c`, 2026-12-05):
   - funnels (2–6 steps, property filters, a window, every start tried, the furthest attempt per person, medians, a breakdown) in one SQL statement with one window function per step;
   - retention by day / week cohorts from the rollups, periods counted from each person's own start, `complete` per cell;
   - the live view: an SSE stream fed by Redis pub/sub, one subscription per API process, bounded queues, sampled and labelled, no database connection held;
@@ -51,6 +51,14 @@
   - measured on 10M events: the worst funnel 105 s → 6.3 s (a frame exclusion made `max()` quadratic; a bad row estimate chose 8M index lookups), retention 0.2–1.4 s.
 
   377 tests. See [PHASE_5_SUMMARY.md](PHASE_5_SUMMARY.md).
+- **Phase 6 built** (2026-12-05), waiting for review:
+  - a tracking plan per project (OFF / FLAG / BLOCK, `PLAN_VIOLATION`, unplanned properties removed in BLOCK), violations counted in Redis and copied every minute;
+  - PII rules applied before storing and publishing: HASH (HMAC with a per-project secret) or DROP, defaults for email / phone / password / token / secret;
+  - retention 35–400 days per project: closed days archived to gzipped NDJSON (sha256, owner download), whole partitions DROPPED when no project needs them, one project's rows DELETEd otherwise, counts checked before either; rollups kept, a time-zone rebuild recounts only raw days;
+  - data requests: EXPORT / DELETE of one whole person (identity graph, archives included), run by the worker with SKIP LOCKED, retries and stale-request pickup; a keyed hash of the subject stays;
+  - measured on 10M events: the policy ~4.8 µs per event (~4 % of a batch); archiving 69,000 events/s, 7.9× smaller than in PostgreSQL; one day's DELETE 575 ms and 56 MB of WAL against DROP 17 ms and 0.3 MB; a DELETE request ~42 s, almost all of it rewriting archive files.
+
+  454 tests. See [PHASE_6_SUMMARY.md](PHASE_6_SUMMARY.md).
 
 ---
 
@@ -231,6 +239,15 @@ Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES /
    - Tracking plan: allowed events and property types; unknown events are kept but flagged (`schema_violations`), or blocked if the project says so.
    - PII scrubbing rules (drop or hash keys like `email`, `phone`).
    - Data requests: export everything about one person (an NDJSON file) and delete it from every partition, the identities and the rollups, as a job with a status.
+   - **Decided when built:**
+     - retention is per project (35–400 days, default 90): at least 35, so a deleted day can never receive an event again (ingest accepts 31 days);
+     - every CLOSED day (older than 31 + 1 days) is archived, one gzipped NDJSON file per project and day with an `event_archives` row (events, bytes, sha256); files are written to `.tmp`, fsynced and renamed; the job is hourly, under a session-level advisory lock (7304);
+     - a partition is DROPPED (DETACH CONCURRENTLY, FINALIZE when pending) once it is past every project's retention; one project's older days are DELETEd row by row; before either, the rows must match the archives exactly, or the job stops;
+     - `projects.events_kept_from` only moves forward and is set before anything is deleted; a time-zone rebuild of the rollups recounts only from the day after it; the rollups themselves are never deleted;
+     - the tracking plan is replaced whole; modes OFF / FLAG / BLOCK; BLOCK rejects unplanned events, wrong types and missing required properties (`PLAN_VIOLATION`) and REMOVES unplanned properties; numbers and booleans may arrive as text; violations of stored or blocked events are counted (duplicates never), in Redis, copied every minute as running totals;
+     - PII rules are fnmatch patterns on the lower-cased key, the first match wins; HASH = `h:` + 32 hex of HMAC-SHA256 with the project's `pii_salt`, values stripped and lower-cased; applied before the plan; each API process caches a project's plan and rules for 30 s (forgotten at once on a PUT through it);
+     - a data request names a userId or an anonymousId and covers the whole person (merged people followed down the chain, all their installs); an event of another user on their install stays; DELETE is one transaction under the people, rollups and archive locks (the last one tried, not waited for), and rewrites the archives of the person's active days (±1 for the time zone) with a byte pre-filter; hourly counts and HyperLogLog sketches stay; the identifiers are cleared, an HMAC of the subject stays;
+     - requests are claimed with `FOR UPDATE SKIP LOCKED`, tried once per run, at most 3 times; RUNNING for 15 minutes counts as abandoned; at most 20 waiting per project; exports expire after 7 days (the file is deleted, the row stays).
 7. **SDK control plane and ingestion health.**
    - Remote SDK config: batch size, flush interval, sampling rate (decided per install, so a person is in or out consistently), blocked events, a kill switch. Versioned, cached with ETag, and a test that old SDKs ignore unknown fields.
    - Ingestion health: accepted / duplicate / rejected by reason and by SDK version, data freshness (how late events arrive).

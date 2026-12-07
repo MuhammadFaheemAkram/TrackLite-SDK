@@ -47,6 +47,7 @@ from app.core.write_keys import clear_cache  # noqa: E402
 from app.core.live_hub import close_live_hub  # noqa: E402
 from app.core.redis_client import close_redis, get_redis  # noqa: E402
 from app.services.live_events import forget_quiet_projects  # noqa: E402
+from app.core.ingest_policy import clear_policies  # noqa: E402
 from app.services.partitions import ensure_partitions  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Base, User  # noqa: E402
@@ -130,10 +131,31 @@ async def empty_redis():
     """Before every test: Redis database 11 empty (token buckets, ingest counters)."""
     await get_redis().flushdb()
     forget_quiet_projects()  # the live view's "nobody watching" memory (Phase 5)
+    clear_policies()  # each process's cached tracking plans and PII rules (Phase 6)
     yield
     # A fresh live hub for the next test: a test that failed with a viewer
     # still subscribed would otherwise leave it there for the next one.
     await close_live_hub()
+
+
+@pytest.fixture(autouse=True)
+def file_dirs(tmp_path, monkeypatch):
+    """Day archives and data-request exports (Phase 6) go to this test's own temporary folder, never var/."""
+    monkeypatch.setattr(settings, "archive_dir", tmp_path / "archives")
+    monkeypatch.setattr(settings, "export_dir", tmp_path / "exports")
+
+
+@pytest.fixture
+async def drop_old_partitions():
+    """Phase 6 tests send events on old days: remove every events_ table before the test window afterwards."""
+    yield
+    async with TestSessionLocal() as session:
+        names = await session.scalars(
+            text("SELECT relname FROM pg_class WHERE relkind IN ('r', 'p') AND relname ~ '^events_[0-9]{8}$' AND relname < 'events_20261104'")
+        )
+        for name in list(names):
+            await session.execute(text(f"DROP TABLE IF EXISTS {name}"))
+        await session.commit()
 
 
 @pytest.fixture

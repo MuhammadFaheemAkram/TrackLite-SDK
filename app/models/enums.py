@@ -34,3 +34,36 @@ class SessionSource(str, enum.Enum):
 
     SDK = "SDK"
     INFERRED = "INFERRED"
+
+
+class TrackingPlanMode(str, enum.Enum):
+    """
+    What ingestion does with events that don't match the project's tracking
+    plan (Phase 6, app/domain/tracking_plan.py).
+
+        OFF     the plan is documentation only; nothing is checked
+        FLAG    every event is stored; mismatches are COUNTED (schema_violations)
+        BLOCK   unplanned events and events with a wrong or missing property
+                are REJECTED (PLAN_VIOLATION); unplanned PROPERTIES are
+                removed from the event, which is kept. Counted as well.
+    """
+
+    OFF = "OFF"
+    FLAG = "FLAG"
+    BLOCK = "BLOCK"
+
+
+class DataRequestKind(str, enum.Enum):
+    """A privacy request about ONE person (Phase 6, app/services/data_request_service.py)."""
+
+    EXPORT = "EXPORT"  # everything stored about them, as one file
+    DELETE = "DELETE"  # all of it removed: events, archives, people, sessions, rollup rows
+
+
+class DataRequestStatus(str, enum.Enum):
+    """PENDING -> RUNNING -> DONE or FAILED. The worker picks PENDING ones every minute."""
+
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    DONE = "DONE"
+    FAILED = "FAILED"

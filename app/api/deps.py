@@ -39,6 +39,8 @@ from app.repositories import UserRepository
 from app.services import AuthService, MeService, MemberService, ProjectService, WriteKeyService
 from app.services.ingest_service import IngestService
 from app.services.funnel_service import FunnelService
+from app.services.data_request_service import DataRequestService
+from app.services.governance_service import GovernanceService
 from app.services.insights_service import InsightsService
 from app.services.retention_service import RetentionService
 from app.services.people_service import PeopleService
@@ -158,3 +160,17 @@ PeopleServiceDep = Annotated[PeopleService, Depends(get_people_service)]
 InsightsServiceDep = Annotated[InsightsService, Depends(get_insights_service)]
 FunnelServiceDep = Annotated[FunnelService, Depends(get_funnel_service)]
 RetentionServiceDep = Annotated[RetentionService, Depends(get_retention_service)]
+
+
+async def get_governance_service(db: DbSession, user: CurrentUser) -> GovernanceService:
+    return GovernanceService(db, user)
+
+
+GovernanceServiceDep = Annotated[GovernanceService, Depends(get_governance_service)]
+
+
+async def get_data_request_service(db: DbSession, user: CurrentUser) -> DataRequestService:
+    return DataRequestService(db, user)
+
+
+DataRequestServiceDep = Annotated[DataRequestService, Depends(get_data_request_service)]

@@ -2,6 +2,9 @@
 INGESTION (Phase 2): one POST /v1/batch, from JSON to rows.
 
     1. check each event (app/domain/events.py): ValidEvent or Rejection
+       Phase 6: then the project's PII rules (app/domain/pii.py) and its
+       tracking plan (app/domain/tracking_plan.py): personal data removed
+       or hashed, BLOCK mode rejects with PLAN_VIOLATION
     2. a second copy of an id INSIDE the batch -> DUPLICATE
     3. the batch's context -> one event_contexts row (found or created)
     4. which ids are ALREADY stored? one SELECT (today's, yesterday's and
@@ -10,7 +13,8 @@ INGESTION (Phase 2): one POST /v1/batch, from JSON to rows.
     6. COMMIT, then answer: ACCEPTED (returned by the INSERT) or DUPLICATE
     7. count the batch in Redis (best effort, after the commit), add the
        accepted events' ids to the live unique counts (Phase 4, HyperLogLog),
-       and publish them to the live view (Phase 5, Redis pub/sub)
+       publish them to the live view (Phase 5, Redis pub/sub), and count
+       the tracking-plan violations (Phase 6)
 
 The answer is sent only after the COMMIT: a 200 means "safe in PostgreSQL",
 and the SDK may delete its copies. (Phase 8 measures the faster alternative,
@@ -58,6 +62,7 @@ this batch's days (app/services/partitions.py), and run the batch ONCE
 more. It's the rare path, so its cost doesn't matter. Losing events would.
 """
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -72,14 +77,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import clock
 from app.core.config import settings
+from app.core.ingest_policy import IngestPolicy, get_ingest_policy
 from app.core.redis_client import get_redis
-from app.domain.events import Rejection, ValidEvent, clock_offset, echo_id, validate_event
+from app.domain.events import PLAN_VIOLATION, Rejection, ValidEvent, clock_offset, echo_id, validate_event
+from app.domain.tracking_plan import Violation, ViolationKind
 from app.models import Event, EventContext
 from app.schemas.batch import BatchContext, BatchRequest, BatchResponse, EventResult, EventStatus
 from app.services.ingest_stats import record_batch
 from app.services.live_events import publish_events
 from app.services.live_uniques import record_uniques
 from app.services.partitions import create_missing_partitions
+from app.services.plan_violations import record_violations
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +98,35 @@ CHECK_VIOLATION = "23514"
 def _is_missing_partition(error: DBAPIError) -> bool:
     driver_error = getattr(error.orig, "__cause__", None)
     return getattr(driver_error, "sqlstate", None) == CHECK_VIOLATION and "no partition" in str(driver_error)
+
+
+def violation_message(violation: Violation) -> str:
+    """The REJECTED event's message: what to fix, in the app or in the plan."""
+    match violation.kind:
+        case ViolationKind.UNPLANNED_EVENT:
+            return f"{violation.event_name!r} is not in the project's tracking plan"
+        case ViolationKind.WRONG_TYPE:
+            return f"Property {violation.property!r} has the wrong type for the tracking plan"
+        case ViolationKind.MISSING_PROPERTY:
+            return f"Property {violation.property!r} is required by the tracking plan"
+    return "The event doesn't match the project's tracking plan"
+
+
+def apply_policy(policy: IngestPolicy, event: ValidEvent) -> tuple[ValidEvent, tuple[Violation, ...], bool]:
+    """
+    PII rules first, then the plan: (the event to store, its violations, blocked?).
+
+    In that order because a HASHED value is what gets stored, so it's what
+    the plan should check (an email hashed into "h:…" is still a string),
+    and a DROPPED key was never "sent" as far as the plan is concerned.
+    """
+    properties, scrubbed = policy.scrubber.scrub(event.properties)
+    check = policy.plan.check(event.name, properties)
+    if check.blocked:
+        return event, check.violations, True
+    if scrubbed or check.properties is not event.properties:
+        event = dataclasses.replace(event, properties=check.properties)
+    return event, check.violations, False
 
 
 def context_hash(context: BatchContext) -> str:
@@ -107,14 +144,25 @@ class IngestService:
         offset = clock_offset(batch.sent_at, received_at)
         max_age = timedelta(days=settings.max_event_age_days)
         max_future = timedelta(hours=settings.max_event_future_hours)
+        policy = await get_ingest_policy(self.db, project_id)
 
         # 1 + 2: check every event, in order. results[i] answers events[i].
         results: list[EventResult | None] = [None] * len(batch.events)
         valid: list[tuple[int, ValidEvent]] = []
         ids_in_batch: set[uuid.UUID] = set()
         rejected_codes: Counter[str] = Counter()
+        # Phase 6: violations by event id (counted only if the event is stored), and the blocked ones.
+        violations_of: dict[uuid.UUID, tuple[Violation, ...]] = {}
+        blocked: Counter[Violation] = Counter()
         for index, raw in enumerate(batch.events):
             outcome = validate_event(raw, offset, received_at, max_age, max_future)
+            if not isinstance(outcome, Rejection) and outcome.id not in ids_in_batch:
+                outcome, violations, is_blocked = apply_policy(policy, outcome)
+                if is_blocked:
+                    blocked.update(violations)
+                    outcome = Rejection(PLAN_VIOLATION, violation_message(next(v for v in violations if v.kind is not ViolationKind.UNPLANNED_PROPERTY)))
+                elif violations:
+                    violations_of[outcome.id] = violations
             if isinstance(outcome, Rejection):
                 results[index] = EventResult(id=echo_id(raw), status=EventStatus.REJECTED, code=outcome.code, message=outcome.message)
                 rejected_codes[outcome.code] += 1
@@ -158,6 +206,10 @@ class IngestService:
         stored = [event for _, event in valid if event.id in inserted]
         await record_uniques(get_redis(), project_id, time_zone, stored)
         await publish_events(get_redis(), project_id, stored)
+        counted: Counter[Violation] = Counter(blocked)
+        for event in stored:
+            counted.update(violations_of.get(event.id, ()))
+        await record_violations(get_redis(), project_id, received_at, counted, blocked)
 
         return BatchResponse(accepted=accepted, duplicates=duplicates, rejected=rejected, results=final_results)
 

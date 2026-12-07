@@ -58,6 +58,10 @@ DAYS = 30
 NAMES = 20
 REDIS_URL = "redis://localhost:6379/10"
 
+# :day must be a timezone-aware datetime (UTC midnight), not a date: the
+# subquery is analysed first, so PostgreSQL types the parameter as
+# timestamptz, and asyncpg would send a plain date as LOCAL midnight (on a
+# machine in UTC+5: 19:00 UTC the day before, so event_date one day early).
 GENERATE_DAY = """
 INSERT INTO events (project_id, event_date, id, name, ts, client_ts, received_at,
                     anonymous_id, user_id, properties, context_id)
@@ -193,7 +197,7 @@ async def main(total: int, installs: int, keep: bool) -> None:
                 text(GENERATE_DAY),
                 {
                     "project_id": project_id,
-                    "day": first_day + timedelta(days=n),
+                    "day": datetime.combine(first_day + timedelta(days=n), datetime.min.time(), UTC),
                     "users": users,
                     "installs": installs,
                     "names": NAMES,

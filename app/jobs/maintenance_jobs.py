@@ -8,13 +8,23 @@ The worker's CRON jobs:
                                  identities and sessions
     build_rollups                every minute (Phase 4): new events -> the hourly
                                  and daily rollups the charts read
+    flush_plan_violations        every minute (Phase 6): tracking-plan violation
+                                 counts Redis -> schema_violations
+    run_data_requests            every minute (Phase 6): EXPORT / DELETE requests,
+                                 and expired export files
+    apply_retention              every hour (Phase 6): archive closed days, drop /
+                                 delete the days past each project's retention
 
 All are safe to run twice, or on two workers at once:
   - partitions: an advisory lock, then "create only what's missing";
   - stats: totals are OVERWRITTEN, never added (app/services/ingest_stats.py);
   - people and sessions, rollups: a TRY lock (the second one skips), and a
     watermark committed with the rows (app/services/derive_service.py,
-    app/services/rollup_service.py).
+    app/services/rollup_service.py);
+  - violations: totals overwritten, like the stats;
+  - data requests: FOR UPDATE SKIP LOCKED (each worker takes a different one);
+  - retention: a TRY lock, a watermark of archived days, files written
+    under a temporary name and renamed.
 That's the rule for every scheduled job: a crash, a retry or a second
 worker must never double anything.
 """
@@ -23,10 +33,13 @@ import logging
 
 from app.core import clock
 from app.core.redis_client import get_redis
+from app.services.archive_service import apply_retention as retention
+from app.services.data_request_service import run_data_requests as run_requests
 from app.services.derive_service import derive_people_and_sessions as derive
 from app.services.ingest_stats import flush_settled_minutes
 from app.services.rollup_service import build_rollups as build
 from app.services.partitions import ensure_partitions
+from app.services.plan_violations import flush_violations
 
 logger = logging.getLogger(__name__)
 
@@ -87,3 +100,41 @@ async def build_rollups(ctx: dict) -> int:
             "caught up" if report.caught_up else "more next run",
         )
     return report.events
+
+
+async def flush_plan_violations(ctx: dict) -> int:
+    async with ctx["sessions"]() as session:
+        return await flush_violations(get_redis(), session, clock.utc_now())
+
+
+async def run_data_requests(ctx: dict) -> int:
+    report = await run_requests(ctx["sessions"], clock.utc_now())
+    if report.done or report.failed or report.retried or report.expired_files:
+        logger.info(
+            "Data requests: %d done, %d failed, %d to retry, %d expired export file(s) deleted%s",
+            report.done,
+            report.failed,
+            report.retried,
+            report.expired_files,
+            "; a DELETE waits for retention" if report.waiting else "",
+        )
+    return report.done
+
+
+async def apply_retention(ctx: dict) -> int:
+    report = await retention(ctx["sessions"], clock.utc_now().date())
+    if report.busy:
+        logger.info("Retention: another worker is on it, skipping this run")
+    elif report.archived_files or report.dropped_partitions or report.deleted_days:
+        logger.info(
+            "Retention: archived %d file(s) (%d events, %d bytes); dropped %d partition(s); "
+            "deleted %d project-day(s) (%d events); %.1f s",
+            report.archived_files,
+            report.archived_events,
+            report.archived_bytes,
+            report.dropped_partitions,
+            report.deleted_days,
+            report.deleted_events,
+            report.seconds,
+        )
+    return report.archived_files

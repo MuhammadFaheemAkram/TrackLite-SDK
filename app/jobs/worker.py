@@ -11,6 +11,10 @@ The jobs are CRON jobs (app/jobs/maintenance_jobs.py):
     derive_people_and_sessions   every minute (at :40), Phase 3
     build_rollups                every minute (at :50), Phase 4: after the people
                                  job, whose watermark it never passes
+    flush_plan_violations        every minute (at :15), Phase 6
+    run_data_requests            every minute (at :25), Phase 6
+    apply_retention              every hour (at :20 past), Phase 6; up to an
+                                 hour per run (the first run archives the backlog)
 
 CRON IN ARQ: `cron(function, minute=5, hour=0)` runs at 00:05. Each run's
 job id comes from its scheduled time, so two worker processes still run it
@@ -24,8 +28,6 @@ waits: the ingest stats (they stay in Redis for a day) and people and
 sessions, and the rollups (the watermarks simply stay behind until the
 worker is back, then they catch up).
 
-Later phases add retention and data requests (Phase 6).
-
 Android analogy: WorkManager's PeriodicWorkRequest, in its own process.
 """
 
@@ -38,7 +40,15 @@ from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.core.logging import setup_logging
 from app.core.redis_client import close_redis
-from app.jobs.maintenance_jobs import build_rollups, derive_people_and_sessions, ensure_event_partitions, flush_ingest_stats
+from app.jobs.maintenance_jobs import (
+    apply_retention,
+    build_rollups,
+    derive_people_and_sessions,
+    ensure_event_partitions,
+    flush_ingest_stats,
+    flush_plan_violations,
+    run_data_requests,
+)
 
 
 def redis_settings() -> RedisSettings:
@@ -74,6 +84,12 @@ class WorkerSettings:
         # (a big backlog): the advisory lock makes the second one skip.
         cron(derive_people_and_sessions, second=40),
         cron(build_rollups, second=50),
+        cron(flush_plan_violations, second=15),
+        # An export or a DELETE that rewrites archives can take minutes.
+        cron(run_data_requests, second=25, timeout=15 * 60),
+        # The first run archives every closed day there is: allow it an hour.
+        # (Each finished day is kept: a run that is cut off resumes there.)
+        cron(apply_retention, minute=20, second=0, timeout=60 * 60),
     ]
     on_startup = startup
     on_shutdown = shutdown

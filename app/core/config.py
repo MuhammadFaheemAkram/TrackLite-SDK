@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.5.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.6.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -167,6 +167,24 @@ class Settings(BaseSettings):
     live_queue_size: int = Field(default=100, ge=1)  # messages waiting for one slow viewer
     live_events_per_message: int = Field(default=20, ge=1)  # per published batch; the rest are counted
     live_quiet_seconds: float = Field(default=2.0, ge=0)  # after a PUBLISH nobody heard, skip publishing this long
+
+    # --- Data lifecycle and governance (Phase 6) -------------------------------
+    # Raw events are kept this many days by default (each project can choose
+    # 35-400 days: app/schemas/governance.py). Older days are archived to files
+    # first (app/services/archive_service.py). Rollups are kept regardless.
+    default_retention_days: int = Field(default=90, ge=35, le=400)
+    # Where the day archives and the data-request exports are written. On a
+    # real server: a mounted volume, or object storage (S3) in a later version.
+    archive_dir: Path = PROJECT_ROOT / "var" / "archives"
+    export_dir: Path = PROJECT_ROOT / "var" / "exports"
+    # An export can be downloaded for this many days, then its file is deleted.
+    export_keep_days: int = Field(default=7, ge=1)
+    # Each API process remembers a project's tracking plan and PII rules this
+    # long (app/core/ingest_policy.py): a change reaches every process within it.
+    ingest_policy_cache_seconds: int = Field(default=30, ge=0)
+    # A data request RUNNING this long is taken to be abandoned (a worker that
+    # crashed) and is tried again.
+    data_request_stale_minutes: int = Field(default=15, ge=1)
 
     @model_validator(mode="after")
     def lag_covers_ingest(self) -> "Settings":

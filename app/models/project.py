@@ -6,7 +6,8 @@ Sample", "SpendWise Android"... Every event (Phase 2) belongs to exactly one
 project, chosen by the WRITE KEY the SDK sends (app/models/write_key.py).
 That's how one TrackLite server keeps many apps' data apart.
 
-    projects          id, name, time_zone
+    projects          id, name, time_zone; from Phase 6 also retention_days,
+                      tracking_plan_mode, pii_rules, pii_salt, events_kept_from
     project_members   (project, user) -> role OWNER / VIEWER
 
 THE REPORTING TIME ZONE
@@ -21,15 +22,18 @@ Android analogy: a project is like a Firebase project: one google-services.json
 per app, and the console groups the data by it.
 """
 
+import json
 import uuid
-from datetime import datetime
-from typing import TYPE_CHECKING
+from datetime import date, datetime
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import DateTime, Enum, ForeignKey, String, func
+from sqlalchemy import Date, DateTime, Enum, ForeignKey, Integer, LargeBinary, String, func, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from app.domain.pii import DEFAULT_PII_RULES, rules_to_json
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
-from app.models.enums import ProjectRole
+from app.models.enums import ProjectRole, TrackingPlanMode
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -45,6 +49,31 @@ class Project(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Who created it (kept for the record; ownership itself is a member row).
     # SET NULL: deleting that account must not delete the project of a whole team.
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+    # --- Phase 6: data lifecycle and governance ---
+    # Raw events are kept this many days, then archived and deleted
+    # (app/services/archive_service.py). The rollups stay.
+    retention_days: Mapped[int] = mapped_column(Integer, server_default="90")
+    tracking_plan_mode: Mapped[TrackingPlanMode] = mapped_column(
+        Enum(TrackingPlanMode, name="tracking_plan_mode"), server_default=TrackingPlanMode.OFF.value
+    )
+    # [{"pattern": "*email*", "action": "HASH"}, ...]: app/domain/pii.py
+    pii_rules: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, server_default=text("'" + json.dumps(rules_to_json(DEFAULT_PII_RULES)) + "'::jsonb")
+    )
+    # The SECRET key of the HASH action: 32 random bytes per project, made by
+    # PostgreSQL itself (gen_random_uuid() uses the system's strong random
+    # source; two of them give 244 random bits). Never shown by the API.
+    pii_salt: Mapped[bytes] = mapped_column(
+        LargeBinary,
+        server_default=text("decode(replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''), 'hex')"),
+    )
+
+    # Raw events of the days BEFORE this one have been deleted from PostgreSQL
+    # (archived first: app/services/archive_service.py). None: nothing deleted
+    # yet. It only moves forward (a longer retention doesn't bring days back).
+    # A time-zone rebuild of the rollups starts after it (app/services/rollup_service.py).
+    events_kept_from: Mapped[date | None] = mapped_column(Date)
 
     def __repr__(self) -> str:
         return f"<Project {self.name}>"

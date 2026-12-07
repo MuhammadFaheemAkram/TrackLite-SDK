@@ -95,6 +95,15 @@ The server corrects the phone's clock: `ts = timestamp + (server's receive time 
 
 So a phone that was offline for 3 weeks still delivers everything. One offline for 2 months loses what's older than 31 days.
 
+### The project's rules (Phase 6): PII and the tracking plan
+
+The project's owner can set two rules the server applies to every new event. The SDK needs to change nothing for either; it only needs to treat the new code like every other `REJECTED`.
+
+- **PII rules** change what is stored, never the answer. Property keys matching a rule are **removed** (`*password*`, `*token*`, `*secret*` by default) or **hashed** (`*email*`, `*phone*` by default: the value is stored as `h:` + 32 hex characters, the same for the same value in this project). The event is `ACCEPTED`.
+- **The tracking plan**, in mode `BLOCK`, refuses events the plan doesn't allow: `REJECTED` with code **`PLAN_VIOLATION`** (an event name not in the plan, a property of the wrong type, a required property missing). A property the plan doesn't list is **removed** and the event `ACCEPTED`. In mode `FLAG` everything is stored and only counted. A number may be sent as text (`"12.5"`), a boolean as `"true"` / `"false"`.
+
+Like every `REJECTED`, `PLAN_VIOLATION` is final: drop the event from the queue. The plan is the app team's own contract; the fix is in the app (or the plan), not in retrying.
+
 ### The answer: 200 with one result per event
 
 ```json

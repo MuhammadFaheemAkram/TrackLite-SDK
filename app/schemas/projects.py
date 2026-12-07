@@ -38,6 +38,12 @@ class ProjectUpdate(CamelModel):
 
     name: ProjectName | None = None
     time_zone: TimeZoneName | None = None
+    retention_days: int | None = Field(
+        default=None,
+        ge=35,
+        le=400,
+        description="Phase 6: days of RAW events kept (35-400). Older days are archived to files, then deleted. Charts (rollups) are kept.",
+    )
 
 
 class ProjectResponse(CamelModel):
@@ -46,6 +52,7 @@ class ProjectResponse(CamelModel):
     id: uuid.UUID
     name: str
     time_zone: str
+    retention_days: int
     role: ProjectRole
     created_at: UtcDateTime
 

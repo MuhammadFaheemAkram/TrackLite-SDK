@@ -7,6 +7,7 @@ millions of events.
         build_rollups(db)
             1. lock                 pg_try_advisory_xact_lock(7303): one worker at a time
             2. rebuilds             projects whose time zone changed: counted again from scratch
+                                    (from the oldest day still raw, Phase 6)
             3. windows              the events received after the watermark, one window
                                     (60 minutes of arrival time) per statement:
                                     ONE SQL statement reads them once and adds them
@@ -63,7 +64,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.models import Event, RollupDailyEventPeople, RollupDailyPeople, RollupHourly, RollupRebuild, Watermark
+from app.models import Event, Project, RollupDailyEventPeople, RollupDailyPeople, RollupHourly, RollupRebuild, Watermark
 from app.services.derive_service import BEGINNING
 from app.services.derive_service import WATERMARK_NAME as PEOPLE_WATERMARK
 
@@ -124,6 +125,11 @@ SELECT (SELECT count(*) FROM new) AS events,
 WINDOW = "e.received_at > :after AND e.received_at <= :until"
 # A rebuild: every event of one project that the rollups had already counted.
 ONE_PROJECT = "e.project_id = :project_id AND e.received_at <= :until"
+# ...when Phase 6's retention has deleted its oldest days: only the local
+# days from :first_day on (in the NEW zone), all of which are still raw.
+ONE_PROJECT_FROM = (
+    ONE_PROJECT + " AND e.event_date >= :kept_from AND e.ts >= (CAST(:first_day AS timestamp) AT TIME ZONE p.time_zone)"
+)
 
 
 @dataclass
@@ -175,6 +181,35 @@ async def build_rollups(db: AsyncSession, max_windows: int | None = None) -> Rol
     return report
 
 
+async def _rebuild(db: AsyncSession, project_id, position: datetime, report: RollupReport) -> None:
+    """
+    Count one project again (its time zone changed).
+
+    Phase 6: raw events before projects.events_kept_from have been deleted
+    (archived), so they can't be counted again. Their rollup rows are KEPT,
+    cut at the OLD zone's midnight, and only the days from the first local
+    day that is entirely still raw (events_kept_from + 1) are recounted. A
+    zone is up to 14 hours from UTC, so that day's events all fall on
+    events_kept_from or later.
+    """
+    kept_from = await db.scalar(select(Project.events_kept_from).where(Project.id == project_id))
+    if kept_from is None:
+        for table in (RollupHourly, RollupDailyPeople, RollupDailyEventPeople):
+            await db.execute(delete(table).where(table.project_id == project_id))
+        events, values = ONE_PROJECT, {"project_id": project_id, "until": position}
+    else:
+        first_day = kept_from + timedelta(days=1)
+        midnight = datetime(first_day.year, first_day.month, first_day.day)  # local wall-clock time
+        await db.execute(delete(RollupHourly).where(RollupHourly.project_id == project_id, RollupHourly.hour >= midnight))
+        for table in (RollupDailyPeople, RollupDailyEventPeople):
+            await db.execute(delete(table).where(table.project_id == project_id, table.day >= first_day))
+        events = ONE_PROJECT_FROM
+        values = {"project_id": project_id, "until": position, "kept_from": kept_from, "first_day": midnight}
+    if position > BEGINNING:
+        counted = (await db.execute(text(ROLLUP_SQL.format(events=events)), values)).one()
+        report.without_person += counted.without_person
+
+
 async def _one_step(db: AsyncSession, report: RollupReport) -> bool:
     """One transaction: rebuilds (if any) + one window. Returns True when there's nothing more to do."""
     locked = await db.scalar(select(func.pg_try_advisory_xact_lock(ROLLUP_LOCK_ID)))
@@ -192,11 +227,7 @@ async def _one_step(db: AsyncSession, report: RollupReport) -> bool:
     #    will then add to the freshly counted numbers.
     rebuilds = (await db.execute(select(RollupRebuild.project_id, RollupRebuild.requested_at))).all()
     for project_id, requested_at in rebuilds:
-        for table in (RollupHourly, RollupDailyPeople, RollupDailyEventPeople):
-            await db.execute(delete(table).where(table.project_id == project_id))
-        if position > BEGINNING:
-            counted = (await db.execute(text(ROLLUP_SQL.format(events=ONE_PROJECT)), {"project_id": project_id, "until": position})).one()
-            report.without_person += counted.without_person
+        await _rebuild(db, project_id, position, report)
         # Only the request we served: a newer one (the zone changed AGAIN
         # meanwhile) stays for the next step.
         await db.execute(

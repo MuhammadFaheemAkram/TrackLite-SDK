@@ -6,7 +6,14 @@ The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjec
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 5 (this version): funnels, retention and the live view.**
+**Phase 6 (this version): data lifecycle and governance.**
+- a **tracking plan** per project (events, property types, required properties) in mode OFF, FLAG (stored and counted) or BLOCK (rejected with `PLAN_VIOLATION`; unplanned properties removed); violations counted in Redis and copied every minute, with a report per event, kind and property;
+- **PII rules** applied before anything is stored or published: keys matching `*email*`, `*phone*` are HASHED (an HMAC with the project's own secret, so values still match and count), `*password*`, `*token*`, `*secret*` are DROPPED; the owner edits the list;
+- **retention**: raw events kept 35–400 days per project (default 90). Every closed day is written to a gzipped NDJSON **archive** first (sha256, downloadable by the owner); days past every project's retention are **dropped** as whole partitions (`DETACH … CONCURRENTLY`), days past one project's are DELETEd; the rollups stay, so the charts keep their history;
+- **data requests** (GDPR export / erasure): an EXPORT file of one whole person (people, installs, sessions, events, archived events included) or a DELETE of them everywhere, archives included, run by the worker with retries; afterwards only a keyed hash of the subject remains;
+- measured on 10 million events.
+
+**Phase 5: funnels, retention and the live view.**
 - **funnels**: 2–6 ordered steps (each with optional property filters) within a conversion window, every start tried and each person counted at their furthest attempt; conversion per step, the median time between steps, a breakdown by the first step's app version, OS or any property. One SQL statement, one window function per step;
 - **retention**: day or week cohorts (first seen, or first time doing an event), the share who came back (any event, or a chosen one) in each period after, periods counted from each person's own start, with `complete` for periods still running. Read from the rollups only;
 - the **live view**: `GET /projects/{id}/events/live`, a Server-Sent Events stream of the events arriving now, through Redis pub/sub: one subscription per API process, a small queue per viewer, sampled when busy (at most 50 events a second, the rest counted in `skipped`), no database connection held while streaming;
@@ -131,7 +138,7 @@ python3 -c "import secrets; print('tl_live_' + secrets.token_urlsafe(24))"
 .venv/bin/uvicorn app.main:app --port 8012
 ```
 
-The worker (a second terminal): partition maintenance, the ingest counters, and (Phase 3) people and sessions.
+The worker (a second terminal): partition maintenance, the ingest counters, people and sessions (Phase 3), the rollups (Phase 4), and (Phase 6) the violation counts, data requests and the hourly retention job.
 
 ```bash
 .venv/bin/arq app.jobs.worker.WorkerSettings
@@ -159,7 +166,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-377 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+454 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
 
 **Measure ingestion** (the API running; see the script's docstring for the rate limit):
 
@@ -179,6 +186,12 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/python -m scripts.measure_rollups
 ```
 
+**Measure Phase 6 on 10M events**: the ingest policy, archiving, DELETE against DROP, data requests (the TEST database; ~7 GB of disk, ~15 minutes):
+
+```bash
+.venv/bin/python -m scripts.measure_retention
+```
+
 **Measure funnels and retention on 10M events** (after `measure_rollups --keep`, which leaves its data in the test database):
 
 ```bash
@@ -191,7 +204,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 
 ---
 
-## API (Phases 1–5)
+## API (Phases 1–6)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -206,7 +219,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `GET /projects` | you | your projects, with your role in each |
 | `POST /projects` | you | create one: you're OWNER; the answer holds its first write key **once** |
 | `GET /projects/{id}` | member | one project |
-| `PATCH /projects/{id}` | OWNER | name, time zone |
+| `PATCH /projects/{id}` | OWNER | name, time zone, `retentionDays` (35–400, Phase 6) |
 | `GET /projects/{id}/keys` | OWNER | keys without secrets (prefix, last used, revoked) |
 | `POST /projects/{id}/keys` | OWNER | a new key, shown once (**409 KEY_LIMIT** with 2 active) |
 | `POST /projects/{id}/keys/{keyId}/revoke` | OWNER | stop a key (idempotent) |
@@ -226,6 +239,14 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 | `POST /projects/{id}/insights/funnel` | member | Phase 5: `{"steps": [{"event": "app_opened"}, {"event": "purchase", "where": {"plan": "pro"}}], "from", "to", "windowMinutes": 1440, "breakdown"}`: people, conversion and median seconds per step, `segments`, `processedUntil`. ≤ 31 days to enter, window ≤ 30 days |
 | `POST /projects/{id}/insights/retention` | member | `{"unit": "day"\|"week", "from", "to", "periods": 7, "startEvent", "returnEvent"}`: cohorts with `size` and one cell per started period (`people`, `rate`, `complete`), `rolledUpTo` |
 | `GET /projects/{id}/events/live` | member | an SSE stream (`text/event-stream`): `ready`, `events` (`events` + `skipped`), `: keep-alive` every 15 s, `closed`. **503 LIVE_UNAVAILABLE** without Redis or with too many viewers |
+| `GET /projects/{id}/tracking-plan` · `PUT` | member · OWNER | Phase 6: `{"mode": "OFF"\|"FLAG"\|"BLOCK", "events": [{"name", "description", "properties": {"plan": {"type": "string", "required": true}}}]}`, replaced whole |
+| `GET /projects/{id}/tracking-plan/violations` | member | `?from=&to=` (UTC days, ≤ 92): per event, kind (`UNPLANNED_EVENT`, `UNPLANNED_PROPERTY`, `WRONG_TYPE`, `MISSING_PROPERTY`) and property: `count`, `blocked` |
+| `GET /projects/{id}/pii-rules` · `PUT` | member · OWNER | `{"rules": [{"pattern": "*email*", "action": "HASH"\|"DROP"}]}`, the first match wins |
+| `GET /projects/{id}/archives` | member | `retentionDays`, `eventsKeptFrom`, the day archives (`events`, `bytes`, `sha256`, `deletedAt`, `rewrittenAt`) |
+| `GET /projects/{id}/archives/{day}` | OWNER | one UTC day's events, `.ndjson.gz` (`X-Archive-SHA256`) |
+| `POST /projects/{id}/data-requests` | OWNER | `{"kind": "EXPORT"\|"DELETE", "userId"\|"anonymousId"}` → **202** PENDING (**409 TOO_MANY_OPEN_REQUESTS** at 20) |
+| `GET /projects/{id}/data-requests` · `/{rid}` | OWNER | status PENDING → RUNNING → DONE / FAILED, `people`, `events`, `archivedEvents`, `subjectHash` |
+| `GET /projects/{id}/data-requests/{rid}/file` | OWNER | an EXPORT's `.ndjson.gz` for 7 days (**409 NOT_READY**, **410 GONE**) |
 
 A stranger gets **404** for every project route (the project might as well not exist); a viewer gets **403** for an owner's action. Pages: pass `nextCursor` back as `?cursor=`; a cursor that isn't ours is a **422**. Insights ranges are whole local days (`?from=2026-11-06&to=2026-12-05`, both included); a backwards or too long range is **422 INVALID_RANGE**.
 
@@ -234,7 +255,7 @@ A stranger gets **404** for every project route (the project might as well not e
 | Method + path | What |
 | --- | --- |
 | `GET /v1/config` | the SDK's server-side settings. `ETag` + `Cache-Control: private, max-age=300`; `If-None-Match` → **304**. **401 INVALID_WRITE_KEY** for a missing, unknown or revoked key |
-| `POST /v1/batch` | up to 100 events (gzip welcome). **200** with one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code). **413** too big / too many, **415** encoding, **422** envelope, **429** rate limited (`Retry-After`). The full contract: [docs/SDK_CONTRACT.md](docs/SDK_CONTRACT.md) |
+| `POST /v1/batch` | up to 100 events (gzip welcome). **200** with one result per event (`ACCEPTED` / `DUPLICATE` / `REJECTED` + code; Phase 6: `PLAN_VIOLATION` in BLOCK mode). PII rules apply before storing. **413** too big / too many, **415** encoding, **422** envelope, **429** rate limited (`Retry-After`). The full contract: [docs/SDK_CONTRACT.md](docs/SDK_CONTRACT.md) |
 
 ```json
 {"enabled": true, "batchSize": 20, "flushIntervalSeconds": 900, "samplingRate": 1.0,
@@ -258,8 +279,10 @@ app/
       auth.py  me.py         dashboard accounts
       projects.py            projects, write keys, members
       people.py              people, their timelines and sessions
-      insights.py            charts (Phase 4); NEW: POST funnel, POST retention
-      live.py                NEW: GET events/live, the SSE stream (closes its DB session first)
+      insights.py            charts (Phase 4), funnel and retention (Phase 5)
+      live.py                GET events/live, the SSE stream (closes its DB session first)
+      governance.py          NEW: tracking plan, violations, PII rules, archives
+      data_requests.py       NEW: EXPORT / DELETE requests and the export file
       sdk.py                 GET /v1/config, POST /v1/batch
       health.py              /health, /ready
   core/
@@ -269,7 +292,8 @@ app/
     request_body.py          the size limit and gzip for POST /v1/batch (a custom route class)
     token_bucket.py          the per-key token bucket (a Lua script in Redis), fail open
     redis_client.py          one Redis client per process, short timeouts
-    live_hub.py              NEW: one pub/sub connection per process, a bounded queue per viewer
+    live_hub.py              one pub/sub connection per process, a bounded queue per viewer
+    ingest_policy.py         NEW: each project's plan + PII rules, cached 30 s per process
     http_cache.py            ETag from content, If-None-Match, 304
     cursors.py               opaque keyset-pagination cursors
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
@@ -282,14 +306,18 @@ app/
     events.py                the rules for one event + clock-skew correction (pure)
     identity.py              the identity rules: who is the same person (pure)
     sessions.py              the 30-minute gap rule, the tests' reference (pure)
-    funnels.py               NEW: the funnel rule, every start tried (pure; the tests' reference)
-  jobs/                      the arq worker and its four cron jobs
+    funnels.py               the funnel rule, every start tried (pure; the tests' reference)
+    tracking_plan.py         NEW: checking one event against the plan (pure)
+    pii.py                   NEW: the PII rules: match keys, HMAC values (pure)
+  jobs/                      the arq worker and its seven cron jobs
   models/                    users, refresh_tokens, rate_limit_counters,
                              projects, project_members, write_keys,
                              events (partitioned by day), event_contexts, ingest_stats,
                              people, identities, sessions, worker_watermarks (Phase 3),
                              rollup_hourly, rollup_daily_people, rollup_daily_event_people,
-                             rollup_rebuilds (Phase 4)
+                             rollup_rebuilds (Phase 4),
+                             tracking_plan_events, schema_violations,
+                             event_archives, data_requests (Phase 6)
   schemas/                   request / response shapes (camelCase JSON)
   services/
     project_access.py        THE access check: 404 strangers, 403 low role, lock option
@@ -305,16 +333,21 @@ app/
     rollup_service.py        the worker job: events -> rollups (one SQL statement per window)
     insights_service.py      the charts' queries (rollups; raw events only for breakdowns)
     live_uniques.py          HyperLogLog in Redis: PFADD at ingest, PFCOUNT for live uniques
-    funnel_service.py        NEW: the funnel in one SQL statement (one window function per step)
-    retention_service.py     NEW: cohorts and returns, from the rollups
-    live_events.py           NEW: PUBLISH after ingest (quiet when nobody listens), the SSE generator
-alembic/versions/            four migrations
+    funnel_service.py        the funnel in one SQL statement (one window function per step)
+    retention_service.py     cohorts and returns, from the rollups
+    live_events.py           PUBLISH after ingest (quiet when nobody listens), the SSE generator
+    plan_violations.py       NEW: violation counts, Redis -> schema_violations (like the ingest stats)
+    governance_service.py    NEW: the plan, the rules, the retention status
+    archive_service.py       NEW: the hourly job: archive closed days, DROP / DELETE past retention
+    data_request_service.py  NEW: EXPORT / DELETE of one person; the worker side (SKIP LOCKED, retries)
+alembic/versions/            five migrations
 scripts/seed_demo_data.py    the demo accounts, project, key (and partitions)
 scripts/measure_ingest.py    events per second for 1, 20 and 100 events per request
 scripts/measure_derive.py    the people-and-sessions job on a hard mix (test database)
 scripts/measure_rollups.py   raw events vs rollups on 10M events, HyperLogLog's error
-scripts/measure_funnels.py   NEW: funnels and retention on the same 10M events
-tests/                       377 tests (conftest.py explains the fixtures)
+scripts/measure_funnels.py   funnels and retention on the same 10M events
+scripts/measure_retention.py NEW: the policy's cost, archiving, DELETE vs DROP, data requests (10M)
+tests/                       454 tests (conftest.py explains the fixtures)
 tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send
 ```
 
@@ -480,6 +513,55 @@ Two changes, both found with `EXPLAIN ANALYZE`: a window frame without `EXCLUDE 
 
 ---
 
+## One Hour of Retention, Start to Finish
+
+```text
+worker, every hour at :20                                   app/services/archive_service.py
+  1. pg_try_advisory_lock(7304) on ONE autocommit connection   (busy? skip this run)
+  2. archive: every attached partition older than today - 32 days, not archived yet
+       per project of that day: stream its rows (5,000 at a time) -> <project>/2026/09/20260920.ndjson.gz.tmp
+                                fsync, rename, INSERT event_archives (events, bytes, sha256)
+       the watermark "archives" moves past the day; then to the last closed day
+  3. mark: projects.events_kept_from = today - retention_days       (forward only, under the rollups' lock)
+  4. drop: a partition older than EVERY project's events_kept_from
+       count rows per project == the archives?  (else stop: ArchiveMismatchError)
+       ALTER TABLE events DETACH PARTITION events_20260820 CONCURRENTLY;  DROP TABLE events_20260820
+  5. delete: an archived day older than ONE project's events_kept_from
+       DELETE FROM events_20260920 WHERE project_id = P   -> rowcount == archive.events, or ROLLBACK
+  6. pg_advisory_unlock(7304)
+```
+
+## One DELETE Request, Start to Finish
+
+```text
+POST /projects/{id}/data-requests {"kind": "DELETE", "userId": "sara"}   OWNER, 202, PENDING, subjectHash = HMAC(salt, "user:sara")
+worker, every minute at :25                                  app/services/data_request_service.py
+  SELECT ... FOR UPDATE SKIP LOCKED      -> RUNNING, attempts + 1
+  one transaction:
+    pg_advisory_xact_lock(7302), (7303), pg_try_advisory_xact_lock(7304)   (retention running? back to PENDING, next minute)
+    the person: sara's person + everyone merged into her (recursive CTE), their installs
+    DELETE events (user_id = 'sara' OR (user_id IS NULL AND anonymous_id IN installs)), sessions,
+           rollup_daily_people / rollup_daily_event_people rows, people (identities go with them)
+    the archives of her active days (+-1): rewritten without her lines (a byte pre-filter), counts + sha256 updated
+    DONE, userId / anonymousId cleared
+  COMMIT
+```
+
+## Design Decisions (Phase 6)
+
+- **PII first, then the plan.** A hashed email is what gets stored, so it's what the plan checks; a dropped key was never "sent". Both run before the INSERT and before the live view's PUBLISH: nothing unscrubbed reaches PostgreSQL, Redis or a dashboard.
+- **HMAC with a per-project secret, not a plain hash.** `sha256("sara@example.com")` can be found again by hashing a list of emails. The project's own random `pii_salt` makes the hash useless outside it, and the same value still gives the same `h:…`, so counting and funnels keep working.
+- **FLAG before BLOCK.** FLAG stores everything and counts what's wrong; BLOCK rejects. An unplanned PROPERTY is removed rather than rejecting the whole event: the event is right, it just carries something nobody agreed to keep.
+- **Violations counted like the ingest stats.** HINCRBY in Redis, copied every minute as running totals (overwrite, never add). A buggy release can't make one PostgreSQL row the lock every batch waits for.
+- **Archive every closed day, delete only past retention.** A day can't change after 32 days, so its archive is final. Each run then has one new day per project to write, and deleting a day is "is there an archive row?".
+- **DROP when every project is done with a day, DELETE otherwise.** One partition holds every project's day. Dropping it is instant and leaves nothing for VACUUM; it's possible once the day is past every project's retention. Projects with a shorter retention get a row-by-row DELETE of their own rows.
+- **Count before deleting.** The DELETE must remove exactly the archived number of events and a DROP's partition must hold exactly that; otherwise the job stops. Deleting unarchived data is the one mistake it must never make.
+- **The rollups are kept.** Charts keep their history after the raw events go. A time-zone change re-counts only the days that are still raw (`events_kept_from`), and the older days stay in the old zone.
+- **A data request is about the whole person.** A userId or an install leads to the person, every install and every anonymous history merged into them. An event of ANOTHER user on one of their installs stays: the shared-tablet rule, read backwards.
+- **Hourly counts and HyperLogLog sketches stay after a DELETE.** They hold no person. Removing someone from "41 purchases at 14:00" isn't possible and isn't needed; the person's own rows (people, daily-people rollups, events, sessions, archive lines) are what go.
+- **One transaction, three locks.** The people and rollups jobs can't be halfway through (they'd re-create her rows); retention can't be counting the archive being rewritten. Retention can take a while, so the DELETE TRIES that lock and waits for the next minute instead of blocking.
+- **Retried, never doubled.** SKIP LOCKED gives each worker a different request; a crashed worker's request is taken again after 15 minutes; an error is retried at the next run, up to 3 times. Deleting twice deletes nothing more; exporting twice writes the same file.
+
 ## Design Decisions (Phase 5)
 
 - **Funnels from raw events, retention from the rollups.** A funnel needs each event's exact time and order, so it reads raw events: only the step names, only the partitions the range touches, at most 31 days to enter. Retention only needs "was this person active on that day", which the rollups already keep for all of history.
@@ -592,3 +674,11 @@ Two changes, both found with `EXPLAIN ANALYZE`: a window frame without `EXCLUDE 
 23. Open the live stream with curl (the command is at the top of `app/api/routes/live.py`), then send a batch with the demo key. Send the same batch again: why does nothing new appear?
 24. In Swagger, `POST insights/retention` with `{"unit": "week", "periods": 3}`. Which cells say `complete: false`, and why is week 0 one of them?
 25. Set `LIVE_MAX_EVENTS_PER_SECOND=2` in `.env`, restart, open the stream and send a batch of 5 events. What does `skipped` say, and where did the other events go?
+
+**Phase 6:**
+
+26. In Swagger, send a batch with a property `"userEmail": "Sara@Example.com "` and another with `"sara@example.com"`. Look at both rows in `events`: why are the values equal, and why can't you reverse them without the database?
+27. PUT a tracking plan in FLAG mode with only `app_opened`, send a `purchase`, wait a minute, and read `tracking-plan/violations`. Switch to BLOCK and send it again: what does the batch answer say, and what will the SDK do with that event?
+28. In `archive_service.py`, find why a day is "closed" only after 32 days. What could go wrong with an archive written on day 30?
+29. Run `python -m scripts.measure_retention --events 1000000` and compare DELETE and DROP for one day: time, WAL written, disk before and after. Why doesn't the table get smaller after the DELETE?
+30. On paper: Sara used her phone anonymously, logged in, then used a tablet anonymously and logged in there; Omar once logged in on her tablet. A DELETE for `{"anonymousId": "<her tablet>"}`: which events go, and which stay? Check with `tests/test_data_requests.py`.

@@ -152,6 +152,18 @@ class GoneError(AppError):
     code = "GONE"
 
 
+class TooManyOpenRequestsError(ConflictError):
+    """A project has this many data requests waiting already (Phase 6)."""
+
+    code = "TOO_MANY_OPEN_REQUESTS"
+
+
+class ExportNotReadyError(ConflictError):
+    """The export's file isn't written yet (PENDING / RUNNING) or the request failed (Phase 6)."""
+
+    code = "NOT_READY"
+
+
 class PreconditionFailedError(AppError):
     """
     412: the If-Match / If-None-Match header doesn't hold. "You edited
