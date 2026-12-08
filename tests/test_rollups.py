@@ -96,6 +96,26 @@ async def test_a_late_event_adds_to_its_old_bucket(user_client, frozen_clock, db
     assert await daily_people(db) == {date(2026, 12, 5): 1, date(2026, 12, 3): 1}
 
 
+async def test_the_oldest_and_the_newest_event_ingest_accepts_are_both_read(user_client, frozen_clock, db):
+    """
+    Phase 8: both jobs read only the event_date partitions that ingest's
+    rules allow for the window (31 days back, 24 h ahead). The two edges must
+    still be read, by the people job AND the rollup job.
+    """
+    _, key = await create_project(user_client)
+    received = minutes(30)
+    oldest = received - timedelta(days=31) + timedelta(minutes=1)
+    newest = received + timedelta(hours=24) - timedelta(minutes=1)
+    await send(frozen_clock, key, [make_event(at=oldest, anonymous_id="old"), make_event(at=newest, anonymous_id="new")], at=received)
+    report = await process(received)
+
+    assert (report.events, report.without_person) == (2, 0)
+    assert await hourly(db) == {
+        (oldest.replace(minute=0, tzinfo=None), "app_opened"): 1,
+        (newest.replace(minute=0, tzinfo=None), "app_opened"): 1,
+    }
+
+
 async def test_rollups_never_pass_the_people_job(user_client, frozen_clock, db):
     _, key = await create_project(user_client)
     await send(frozen_clock, key, [make_event(at=minutes(0))], at=minutes(1))

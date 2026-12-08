@@ -109,8 +109,11 @@ class EventStatus(StrEnum):
 
 
 class EventResult(CamelModel):
-    # The id as the SDK sent it (null if it wasn't a short string).
-    id: str | None
+    # The id as the SDK sent it; LEFT OUT when it wasn't a short string (the
+    # response drops null fields). Phase 8: the schema said "required", the
+    # answer didn't have it: found by Schemathesis (response_schema_conformance).
+    # The SDK matches results by position, not by id.
+    id: str | None = None
     status: EventStatus
     # Only for REJECTED.
     code: str | None = Field(default=None, description=f"One of: {', '.join(REJECTION_CODES)}.")

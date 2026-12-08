@@ -13,7 +13,7 @@ from typing import Annotated
 
 from pydantic import Field, StringConstraints, field_validator
 
-from app.schemas.common import CamelModel, UtcDateTime
+from app.schemas.common import CamelModel, IsoDay, UtcDateTime
 from app.services.insights_service import BREAKDOWN_PATTERN
 
 EventName = Annotated[str, StringConstraints(min_length=1, max_length=100)]
@@ -45,8 +45,8 @@ class FunnelStep(CamelModel):
 class FunnelRequest(CamelModel):
     steps: list[FunnelStep] = Field(min_length=2, max_length=MAX_STEPS)
     # `from` is a Python keyword: the field is `first`, the JSON key "from".
-    first: date | None = Field(default=None, alias="from", description="First local day to ENTER the funnel.")
-    last: date | None = Field(default=None, alias="to", description="Last local day to enter (default: today).")
+    first: IsoDay | None = Field(default=None, alias="from", description="First local day to ENTER the funnel.")
+    last: IsoDay | None = Field(default=None, alias="to", description="Last local day to enter (default: today).")
     window_minutes: int = Field(
         default=24 * 60, ge=1, le=30 * 24 * 60, description="Time to finish, from step 1 (default: 1 day)."
     )
@@ -90,8 +90,8 @@ class RetentionUnit(StrEnum):
 
 class RetentionRequest(CamelModel):
     unit: RetentionUnit = RetentionUnit.DAY
-    first: date | None = Field(default=None, alias="from", description="First local day of the first cohort.")
-    last: date | None = Field(default=None, alias="to", description="Last local day of the last cohort (default: today).")
+    first: IsoDay | None = Field(default=None, alias="from", description="First local day of the first cohort.")
+    last: IsoDay | None = Field(default=None, alias="to", description="Last local day of the last cohort (default: today).")
     periods: int = Field(default=7, ge=1, le=30, description="Periods after period 0 (days or weeks).")
     start_event: EventName | None = Field(
         default=None, description="Cohort = the day of each person's FIRST such event. Default: their first event of any kind."

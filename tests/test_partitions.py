@@ -6,12 +6,19 @@ tests make partitions around OTHER dates and drop them again afterwards.
 """
 
 import asyncio
-from datetime import date
+from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
 
-from app.services.partitions import days_to_keep_ready, ensure_partitions, existing_partitions, is_events_partition, partition_name
+from app.services.partitions import (
+    days_to_keep_ready,
+    ensure_partitions,
+    event_days_received_between,
+    existing_partitions,
+    is_events_partition,
+    partition_name,
+)
 from tests.conftest import TestSessionLocal
 
 FAR_DAY = date(2027, 6, 15)
@@ -81,6 +88,16 @@ async def test_a_query_for_one_day_reads_only_that_partition():
         plan = "\n".join(rows.scalars())
     assert "events_20261205" in plan
     assert "events_20261204" not in plan
+
+
+def test_the_days_an_event_received_in_a_window_can_have():
+    """Phase 8: 31 days back + 1 spare, 24 h ahead + 1 spare, in UTC days."""
+    after = datetime(2026, 12, 5, 0, 0, 30, tzinfo=UTC)
+    assert event_days_received_between(after, after + timedelta(minutes=10)) == (date(2026, 11, 3), date(2026, 12, 7))
+    # 04:00 in Karachi on the 6th is 23:00 UTC on the 5th: UTC days, like event_date.
+    karachi = timezone(timedelta(hours=5))
+    late = datetime(2026, 12, 6, 4, 0, tzinfo=karachi)
+    assert event_days_received_between(late, late) == (date(2026, 11, 3), date(2026, 12, 7))
 
 
 def test_alembic_can_tell_the_partitions_apart():

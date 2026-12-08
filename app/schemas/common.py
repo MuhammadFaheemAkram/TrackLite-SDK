@@ -14,11 +14,12 @@ Phase 2 adds the INPUT side for events (the SDKs' timestamps), with the
 same rule: ISO-8601 with an offset, never a bare number.
 """
 
-from datetime import UTC, datetime
+import re
+from datetime import UTC, date, datetime
 from typing import Annotated
 from zoneinfo import available_timezones
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, PlainSerializer, StringConstraints
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, PlainSerializer, StringConstraints, WithJsonSchema
 from pydantic.alias_generators import to_camel
 
 
@@ -63,3 +64,50 @@ def check_time_zone(value: str) -> str:
 
 
 TimeZoneName = Annotated[str, StringConstraints(strip_whitespace=True, max_length=64), AfterValidator(check_time_zone)]
+
+
+# A DAY, as "2026-12-05" and nothing else (Phase 8). Pydantic's lax mode also
+# reads a NUMBER as seconds since 1970: `?to=0` became 1970-01-01 and the
+# query answered 31 empty days instead of a 422 (found by Schemathesis:
+# "schema-violating request accepted"). A dashboard that sends a number
+# has a bug; tell it.
+ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _iso_day_only(value: object) -> object:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value  # already a day (built in Python, e.g. by a test)
+    if isinstance(value, str) and ISO_DAY.fullmatch(value):
+        return value  # Pydantic turns it into a date (and checks it exists)
+    raise ValueError("a day as YYYY-MM-DD")
+
+
+IsoDay = Annotated[date, BeforeValidator(_iso_day_only)]
+
+
+# AN EVENT NAME in a request body (blocked events, the tracking plan). The
+# rule itself is checked by each model's validator (with a message that says
+# what is allowed); this puts the same rule IN THE SCHEMA, so a client
+# generator or a fuzzer knows "" or "bad name!" is wrong before sending it
+# (Phase 8: Schemathesis sent "" and was surprised by the 422).
+def _event_name_schema() -> dict:
+    from app.domain.events import EVENT_NAME  # the rule POST /v1/batch applies
+
+    return {"type": "string", "minLength": 1, "maxLength": 100, "pattern": f"^{EVENT_NAME.pattern}$"}
+
+
+EventNameText = Annotated[str, WithJsonSchema(_event_name_schema())]
+
+
+# A WHOLE NUMBER from JSON, as JSON Schema means it (Phase 8): 900 and 900.0
+# are both the integer 900 (JSON has one number type), but true and "900" are
+# not numbers. Pydantic's lax int takes all four; its strict int refuses
+# 900.0, which a schema-following client may send (found by Schemathesis
+# after the first fix). This takes the first two only.
+def _number_not_bool_or_text(value: object) -> object:
+    if isinstance(value, (bool, str, bytes)):
+        raise ValueError("a number, not text or true/false")
+    return value
+
+
+JsonInt = Annotated[int, BeforeValidator(_number_not_bool_or_text)]

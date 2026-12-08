@@ -85,6 +85,7 @@ from app.core.config import settings
 from app.domain.identity import IdentityGraph
 from app.domain.sessions import SESSION_GAP
 from app.models import AppSession, Event, Identity, Person, SessionSource, Watermark
+from app.services.partitions import event_days_received_between
 
 logger = logging.getLogger(__name__)
 
@@ -210,9 +211,16 @@ class ChunkDeriver:
         limit = settings.derive_chunk_events
         columns = (Event.project_id, Event.received_at, Event.ts, Event.anonymous_id, Event.user_id, Event.session_id)
 
+        # The event_date bound: only the partitions that can hold events
+        # received in this window are planned and opened (Phase 8).
+        first_event_date, last_event_date = event_days_received_between(position, window_end)
         query = (
             select(*columns)
-            .where(Event.received_at > position, Event.received_at <= window_end)
+            .where(
+                Event.received_at > position,
+                Event.received_at <= window_end,
+                Event.event_date.between(first_event_date, last_event_date),
+            )
             .order_by(Event.received_at, Event.ts)
             .limit(limit)
         )
@@ -225,8 +233,13 @@ class ChunkDeriver:
             # An EMPTY window in the middle of a backlog (a quiet night, or a
             # fresh database starting in the year 2000): jump to just before
             # the next event instead of walking forward 10 minutes at a time.
+            first_event_date, last_event_date = event_days_received_between(window_end, upper)
             next_at = await self.db.scalar(
-                select(func.min(Event.received_at)).where(Event.received_at > window_end, Event.received_at <= upper)
+                select(func.min(Event.received_at)).where(
+                    Event.received_at > window_end,
+                    Event.received_at <= upper,
+                    Event.event_date.between(first_event_date, last_event_date),
+                )
             )
             if next_at is None:
                 return [], upper
@@ -239,7 +252,12 @@ class ChunkDeriver:
             return complete, complete[-1].received_at
         # Every row shares one received_at (rare: many batches in the same
         # microsecond). Read all of them, however many.
-        query = select(*columns).where(Event.received_at == last).order_by(Event.ts)
+        first_event_date, last_event_date = event_days_received_between(last, last)
+        query = (
+            select(*columns)
+            .where(Event.received_at == last, Event.event_date.between(first_event_date, last_event_date))
+            .order_by(Event.ts)
+        )
         rows = [EventRow(*row) for row in await self.db.execute(query)]
         return rows, last
 

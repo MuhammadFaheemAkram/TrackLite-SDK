@@ -14,3 +14,13 @@ PyJWT==2.15.1
 # arq 0.28 needs redis-py < 6, so redis-py is pinned to the last 5.x.
 redis==5.3.1
 arq==0.28.0
+
+# Phase 8: OpenTelemetry TRACING (off by default; on in Docker Compose), as in
+# DevJourney and RoamReady: a request (or a cron job), its SQL and its Redis
+# calls, as one tree of timed spans in Jaeger. (No httpx instrumentation:
+# TrackLite calls no third party.)
+opentelemetry-sdk==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-instrumentation-fastapi==0.66b3
+opentelemetry-instrumentation-sqlalchemy==0.66b3
+opentelemetry-instrumentation-redis==0.66b3

@@ -157,7 +157,7 @@ Two more final codes, from the project's SDK config (see `GET /v1/config`): **`S
 | Status | What the SDK does |
 | --- | --- |
 | `ACCEPTED` | Stored. Delete it from the local queue. |
-| `DUPLICATE` | An earlier attempt already stored it (the answer was lost). **Treat it exactly like `ACCEPTED`.** |
+| `DUPLICATE` | An earlier attempt already stored it (the answer was lost). **Treat it exactly like `ACCEPTED`.** It can also come back for a batch the SDK sent only ONCE: since Phase 8 the proxy resends a batch to another server when the first one died mid-request, and the first may already have stored it (a batch is stored in one transaction: all of it or none). |
 | `REJECTED` | Refused for good. Delete it from the queue (debug-log the `code`). Sending it again gives the same answer. |
 
 A 200 means the accepted events are **committed in PostgreSQL**. Nothing that was accepted can be lost afterwards.

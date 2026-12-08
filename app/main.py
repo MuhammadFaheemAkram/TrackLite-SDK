@@ -28,11 +28,14 @@ from app.core.logging import setup_logging
 from app.core.middleware import request_context_middleware
 from app.core.live_hub import close_live_hub
 from app.core.redis_client import close_redis
+from app.core.tracing import instrument_app, setup_tracing, shutdown_tracing
 from app.services.partitions import ensure_partitions
 
 # Configure logging FIRST, so everything below can log.
 setup_logging(settings.log_level, settings.log_json)
 logger = logging.getLogger(__name__)
+# Phase 8: OpenTelemetry, when OTEL_ENABLED (app/core/tracing.py).
+setup_tracing("tracklite-api", [engine.sync_engine])
 
 
 @asynccontextmanager
@@ -55,6 +58,7 @@ async def lifespan(api: FastAPI) -> AsyncIterator[None]:
     await close_live_hub()  # ends every live stream (Phase 5)
     await close_redis()
     await engine.dispose()
+    shutdown_tracing()  # Phase 8: send the last spans
 
 
 app = FastAPI(
@@ -76,3 +80,6 @@ app.middleware("http")(request_context_middleware)
 app.include_router(health.router)
 app.include_router(dashboard_router, prefix=settings.api_v1_prefix)
 app.include_router(sdk_router, prefix=settings.sdk_v1_prefix)
+# Phase 8: a SERVER span per request (no-op when tracing is off). Added last,
+# so it wraps everything, our request middleware included.
+instrument_app(app)

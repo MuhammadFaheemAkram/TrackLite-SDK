@@ -12,6 +12,10 @@ and you can find exactly that request in the logs.
 If the client sends its own X-Request-ID, we keep it (letters, digits,
 - _ . only; max 64), so the same id appears on both sides.
 
+Phase 8, with tracing on: X-Trace-Id too, the OpenTelemetry trace id. Paste
+it into Jaeger to see the request's SQL and Redis calls, each timed. The
+request id finds the log lines, the trace id finds the timings.
+
 Android analogy: an OkHttp Interceptor, but on the server side.
 """
 
@@ -23,8 +27,10 @@ import uuid
 from fastapi import Request, Response
 
 from app.core.logging import request_id_var
+from app.core.tracing import current_trace_id
 
 REQUEST_ID_HEADER = "X-Request-ID"
+TRACE_ID_HEADER = "X-Trace-Id"
 VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 logger = logging.getLogger("app.requests")
@@ -51,6 +57,10 @@ async def request_context_middleware(request: Request, call_next) -> Response:
         raise
 
     response.headers[REQUEST_ID_HEADER] = request_id
+    # The tracing middleware wraps this one, so its span is the current one here.
+    trace_id = current_trace_id()
+    if trace_id is not None:
+        response.headers[TRACE_ID_HEADER] = trace_id
     add_private_cache_header(request, response)
     log_request(request, response.status_code, started)
     return response

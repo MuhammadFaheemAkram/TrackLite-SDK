@@ -53,7 +53,7 @@ take turns: the second waits, then sees the partitions the first created.
 import logging
 import re
 from collections.abc import Iterable
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -79,6 +79,35 @@ def is_events_partition(table_name: str | None) -> bool:
 def partition_name(day: date) -> str:
     """2026-12-05 -> "events_20261205"."""
     return f"{EVENT_PARTITION_PREFIX}{day:%Y%m%d}"
+
+
+# The largest max_event_age_days the settings allow (config.py: le=31). The
+# bound below uses it, not the current setting: lowering the setting today
+# doesn't change the dates of events stored yesterday.
+MAX_EVENT_AGE_LIMIT_DAYS = 31
+
+
+def event_days_received_between(after: datetime, until: datetime) -> tuple[date, date]:
+    """
+    The event_date range that can hold an event RECEIVED in (after, until].
+
+    Phase 8. The worker's jobs read "what arrived since the watermark", by
+    received_at, which is NOT the partition key: such a query must plan and
+    open EVERY partition. With 400 days of retention (~440 partitions) that
+    was ~50 ms of planning per query, against 0.5 ms with 38 (see
+    scripts/measure_partitions.py). Ingest's own rules bound the dates: an
+    event received at R has its corrected time within [R - 31 days, R + the
+    future limit] (TOO_OLD / IN_FUTURE), and event_date is that time's UTC
+    day. One spare day on each side.
+
+    The caller passes the two days as PARAMETERS (dates computed here): a
+    cast in SQL (CAST(:after AS date)) depends on the session's time zone, so
+    the planner can't prune with it, only the executor can, after planning
+    every partition anyway (measured: 57 ms, no better).
+    """
+    first = (after.astimezone(UTC) - timedelta(days=MAX_EVENT_AGE_LIMIT_DAYS + 1)).date()
+    last = (until.astimezone(UTC) + timedelta(hours=settings.max_event_future_hours, days=1)).date()
+    return first, last
 
 
 def days_to_keep_ready(today: date) -> list[date]:

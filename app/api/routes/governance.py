@@ -14,7 +14,6 @@ process re-reads them at most every 30 seconds.
 """
 
 import uuid
-from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Query
@@ -22,6 +21,7 @@ from fastapi.responses import FileResponse
 
 from app.api.deps import GovernanceServiceDep
 from app.api.openapi_errors import errors
+from app.schemas.common import IsoDay
 from app.schemas.governance import PiiRules, RetentionStatus, TrackingPlan, ViolationReport
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["Governance"])
@@ -53,8 +53,8 @@ async def replace_tracking_plan(project_id: uuid.UUID, body: TrackingPlan, servi
 async def read_violations(
     project_id: uuid.UUID,
     service: GovernanceServiceDep,
-    first: Annotated[date | None, Query(alias="from", description="First UTC day (default: 6 days before `to`).")] = None,
-    last: Annotated[date | None, Query(alias="to", description="Last UTC day (default: today).")] = None,
+    first: Annotated[IsoDay | None, Query(alias="from", description="First UTC day (default: 6 days before `to`).")] = None,
+    last: Annotated[IsoDay | None, Query(alias="to", description="Last UTC day (default: today).")] = None,
 ):
     """Any member. Summed over the days, most frequent first (≤ 92 days, else **422 INVALID_RANGE**)."""
     return await service.violations(project_id, first, last)
@@ -97,7 +97,7 @@ async def read_retention(project_id: uuid.UUID, service: GovernanceServiceDep):
     response_class=FileResponse,
     responses={200: {"content": {"application/gzip": {}}, "description": "Gzipped NDJSON, one event per line."}, **errors(404)},
 )
-async def download_archive(project_id: uuid.UUID, day: date, service: GovernanceServiceDep):
+async def download_archive(project_id: uuid.UUID, day: IsoDay, service: GovernanceServiceDep):
     """
     OWNER. One UTC day's events of this project, as written when the day
     closed (minus people removed by DELETE data requests since). Check the

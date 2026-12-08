@@ -1,0 +1,191 @@
+# ---------------------------------------------------------------------------
+# TrackLite: everything in containers (Phase 8), run for real on Colima.
+#
+#     colima start --cpu 4 --memory 6       (once per boot: the Linux VM)
+#     docker compose up --build -d          (build the image, start everything)
+#     docker compose ps                     (all healthy?)
+#     docker compose logs -f api worker
+#     docker compose --profile demo run --rm seed     (optional: the demo accounts, project and key)
+#     docker compose down                   (stop; data and archives stay in the volumes)
+#
+#   proxy     nginx on :8092: the load balancer in front of the API replicas,
+#             the one door in (SDKs and the dashboard alike)
+#   api  x2   Uvicorn, ONE process each, no published port (only via the proxy)
+#   worker    arq: the cron jobs (stats, people and sessions, rollups,
+#             retention, data requests, volume alerts)
+#   migrate   `alembic upgrade head` once, then exits
+#   seed      (profile "demo", run by hand) the demo accounts, project and write key
+#   db        PostgreSQL 18 (127.0.0.1:5452: psql, and the load test's final count)
+#   redis     Redis 8: rate limits, counters, live uniques, the live stream, arq
+#   jaeger    the traces: UI on http://localhost:16692 (OTLP in on 4318, inside only)
+#
+# Ports differ from the development setup (8012, 5432) so both can run side
+# by side.
+#
+# Values in ${...} come from .env (never committed): JWT_SECRET_KEY,
+# POSTGRES_PASSWORD, DEMO_USER_PASSWORD, DEMO_WRITE_KEY. The containers get
+# ONLY the variables listed here (.env itself is not in the image: .dockerignore).
+#
+# CONNECTION BUDGET (PostgreSQL allows 100 by default):
+#   api     2 replicas x 20 pool (no overflow)     = 40
+#   worker  1 process  x 10 (= its 10 jobs)        = 10
+#   migrate, seed, the load test's count, psql     = a few     -> ~55
+# ---------------------------------------------------------------------------
+
+x-app: &app
+  image: tracklite-api:local
+  pull_policy: never
+  environment: &app-env
+    DATABASE_URL: postgresql+asyncpg://tracklite_api_user:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db:5432/tracklite_db
+    REDIS_URL: redis://redis:6379/0
+    JWT_SECRET_KEY: ${JWT_SECRET_KEY:?set JWT_SECRET_KEY in .env}
+    # The per-IP login and register limits. They see the client's real address
+    # (nginx's X-Forwarded-For), so they stay on.
+    RATE_LIMIT_ENABLED: ${COMPOSE_RATE_LIMIT_ENABLED:-true}
+    # The per-write-key token bucket (2,000 events/s, burst 10,000). The load
+    # test spreads its SDKs over many projects; with ONE project it shows 429s
+    # and Retry-After (scripts/load_ingest.py --projects 1).
+    INGEST_RATE_LIMIT_ENABLED: ${COMPOSE_INGEST_RATE_LIMIT_ENABLED:-true}
+    LOG_JSON: "true"
+    # Phase 8: every replica and the worker send their spans to Jaeger. ONE
+    # TRACE IN TEN: at hundreds of batches a second, keeping every trace costs
+    # more than it teaches (docs/PHASE_8_SUMMARY.md has the measurement).
+    OTEL_ENABLED: ${COMPOSE_OTEL_ENABLED:-true}
+    OTEL_EXPORTER_ENDPOINT: http://jaeger:4318
+    OTEL_SAMPLE_RATIO: ${COMPOSE_OTEL_SAMPLE_RATIO:-0.1}
+
+services:
+  db:
+    image: postgres:18-alpine
+    command:
+      - postgres
+      # pg_stat_statements: total time per query shape, the first thing to
+      # look at when the database is busy.
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      # The data lives on an SSD: random reads cost about as much as
+      # sequential ones. With the default (4, for spinning disks) the planner
+      # chose a full scan of ingest_stats over its index (Phase 7's finding,
+      # 670 ms -> 84 ms). Set for the whole server here.
+      - -c
+      - random_page_cost=1.1
+    environment:
+      POSTGRES_USER: tracklite_api_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: tracklite_db
+    ports: ["127.0.0.1:5452:5432"]   # this Mac only
+    volumes:
+      - db-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tracklite_api_user -d tracklite_db"]
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    # The append-only file, written to disk once a SECOND (Redis' default
+    # `appendfsync everysec`): a crash loses at most the last second. Fine for
+    # what lives here (counters, rate limits, the job queue's crons). It is why
+    # a 200 from /v1/batch waits for PostgreSQL, not Redis (the Redis Stream
+    # measurement in docs/PHASE_8_SUMMARY.md shows what that second can cost).
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      retries: 30
+
+  jaeger:
+    # All-in-one (collector + storage in memory + UI): fine for one machine.
+    # Production keeps traces in Elasticsearch/OpenSearch/Cassandra, sampled.
+    image: jaegertracing/jaeger:2.23.0
+    ports: ["127.0.0.1:16692:16686"]   # the UI; OTLP (4318) stays on the Compose network
+
+  migrate:
+    <<: *app
+    build: .    # only here: with `build` on every service, Compose builds the same image in parallel
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  seed:
+    <<: *app
+    # Not started by `up`: docker compose --profile demo run --rm seed
+    profiles: ["demo"]
+    environment:
+      <<: *app-env
+      DEMO_USER_PASSWORD: ${DEMO_USER_PASSWORD:?set DEMO_USER_PASSWORD in .env}
+      DEMO_WRITE_KEY: ${DEMO_WRITE_KEY:?set DEMO_WRITE_KEY in .env}
+    command: ["python", "-m", "scripts.seed_demo_data"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  api:
+    <<: *app
+    deploy:
+      replicas: 2
+    environment:
+      <<: *app-env
+      # 20 kept open, NO overflow (RoamReady's finding: with 10 + 10, every
+      # connection above 10 was closed when it came back and opened again on
+      # the next burst, each a fork + a password check in PostgreSQL).
+      DB_POOL_SIZE: "20"
+      DB_MAX_OVERFLOW: "0"
+    volumes:
+      # Read-only: the API only sends the archives and exports (downloads);
+      # the worker writes them.
+      - files:/app/var:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      jaeger:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8012/ready', timeout=3)"]
+      interval: 5s
+      retries: 12
+    stop_grace_period: 20s   # > --timeout-graceful-shutdown 10
+
+  worker:
+    <<: *app
+    command: ["arq", "app.jobs.worker.WorkerSettings"]
+    environment:
+      <<: *app-env
+      DB_POOL_SIZE: "10"      # = WORKER_MAX_JOBS (10 jobs at once): never waits, never churns
+      DB_MAX_OVERFLOW: "0"
+    volumes:
+      - files:/app/var        # writes the day archives and the exports
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # SIGTERM -> no new jobs; running ones get WORKER_SHUTDOWN_WAIT_SECONDS (30),
+    # then cancelled. Every job is safe to cut short (watermarks and archives
+    # resume where they stopped: Phases 3, 4 and 6).
+    stop_grace_period: 40s
+
+  proxy:
+    image: nginx:1.28-alpine
+    ports: ["8092:80"]
+    volumes:
+      # A DIRECTORY mount, not the single file: an editor that saves by writing
+      # a new file would leave a single-file mount on the old one (DevJourney's
+      # finding). `docker compose exec proxy nginx -s reload` after an edit.
+      - ./deploy/nginx:/etc/nginx/conf.d:ro
+    command: ["nginx", "-c", "/etc/nginx/conf.d/nginx.conf", "-g", "daemon off;"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  db-data:
+  redis-data:
+  files:

@@ -20,6 +20,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from app.api.deps import PeopleServiceDep
+from app.api.params import RowId
 from app.schemas.people import PeoplePage, PersonResponse, SessionPage, TimelinePage
 
 router = APIRouter(prefix="/projects/{project_id}/people", tags=["People"])
@@ -45,7 +46,7 @@ async def list_people(
 
 
 @router.get("/{person_id}", response_model=PersonResponse)
-async def read_person(project_id: uuid.UUID, person_id: int, service: PeopleServiceDep):
+async def read_person(project_id: uuid.UUID, person_id: RowId, service: PeopleServiceDep):
     """A merged-away id answers with the person it went into (look at `id`)."""
     return await service.get(project_id, person_id)
 
@@ -53,7 +54,7 @@ async def read_person(project_id: uuid.UUID, person_id: int, service: PeopleServ
 @router.get("/{person_id}/events", response_model=TimelinePage)
 async def person_timeline(
     project_id: uuid.UUID,
-    person_id: int,
+    person_id: RowId,
     service: PeopleServiceDep,
     limit: PageSize = 50,
     cursor: Cursor = None,
@@ -69,7 +70,7 @@ async def person_timeline(
 @router.get("/{person_id}/sessions", response_model=SessionPage)
 async def person_sessions(
     project_id: uuid.UUID,
-    person_id: int,
+    person_id: RowId,
     service: PeopleServiceDep,
     limit: PageSize = 20,
     cursor: Cursor = None,

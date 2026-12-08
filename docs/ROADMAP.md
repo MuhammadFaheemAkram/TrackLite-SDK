@@ -59,7 +59,7 @@
   - measured on 10M events: the policy ~4.8 µs per event (~4 % of a batch); archiving 69,000 events/s, 7.9× smaller than in PostgreSQL; one day's DELETE 575 ms and 56 MB of WAL against DROP 17 ms and 0.3 MB; a DELETE request ~42 s, almost all of it rewriting archive files.
 
   454 tests. See [PHASE_6_SUMMARY.md](PHASE_6_SUMMARY.md).
-- **Phase 7 built** (2026-12-07), waiting for review:
+- **Phase 7 committed** (`8e283a2`, 2026-12-07):
   - a remote SDK config per project (kill switch, batch size, flush interval, sampling, blocked events, session timeout), append-only versions with history, `version` added to `GET /v1/config`, served from the 30 s policy cache; the kill switch (`SDK_DISABLED`) and blocked events (`EVENT_BLOCKED`) also enforced at ingest;
   - sampling per install (SHA-256 of the lower-cased anonymousId against rate × 2^32), shared test vectors; a test that a Phase 1 SDK reads today's config, a contract file with future fields;
   - ingestion health per SDK version, by rejection code and per hour, with a lateness histogram and the live last-event time;
@@ -68,6 +68,16 @@
   - measured on 11.8M ingest_stats rows (1,001 projects): the week-long health screen ~670 ms → 84 ms once the planner was told the disk is an SSD (`random_page_cost` 1.1: an index scan instead of a full scan); the volume alert 167 ms for 1,001 projects; `GET /v1/config` 1,555 requests/s with the policy cache, 629 without; a refused key 1.4 µs from the cache.
 
   505 tests. See [PHASE_7_SUMMARY.md](PHASE_7_SUMMARY.md).
+- **Phase 8 built** (2026-12-08), waiting for review:
+  - Docker Compose: PostgreSQL 18 (`random_page_cost` 1.1, `pg_stat_statements`), Redis 8 (append-only file), two API replicas behind nginx (`:8092`), the worker, `migrate`, `seed` (profile demo), Jaeger; one non-root image; a connection budget of ~55;
+  - nginx retries `POST /v1/batch` on the other replica even after sending it (`non_idempotent`: safe because ingestion is idempotent by event id); the SSE location unbuffered;
+  - OpenTelemetry tracing, off by default, 1 in 10 in Compose; the batch's counts on its span; `X-Trace-Id` / `trace_id` only for sampled traces; nothing secret or personal in a span (tested);
+  - Schemathesis over every operation in two passes; 3 server errors and 5 contract gaps found and fixed (with tests), 16 business rules in a reviewed baseline;
+  - the ingestion load test: 2,000 simulated SDKs with retries and lost answers, a rolling restart and a `kill -9` of each replica mid-run: every event stored exactly once;
+  - INSERT vs COPY vs a Redis Stream buffer, and what a Redis crash loses; partitions and the jobs at 400 days of retention;
+  - measured: every event stored exactly once through a rolling restart (62,114 events from 2,000 SDKs, 2 % of answers lost on purpose) and a `kill -9` of each replica (144,100); the ceiling ~10,100 events/s with the API's CPU at 99 % and PostgreSQL at 31 %; tracing at 1 in 10 costs 2 %; PostgreSQL alone ingests ~91,000 events/s in 100-event INSERTs (COPY via staging 78,500; a Redis Stream acks 146,700 but holds them only in Redis, all of them lost on a crash without AOF); at 408 partitions the jobs ran ~33 % slower until their reads got an `event_date` bound (planning 64 ms → 1.5 ms); 20 of 20 mutations caught;
+
+  536 tests. See [PHASE_8_SUMMARY.md](PHASE_8_SUMMARY.md).
 
 ---
 
@@ -274,6 +284,13 @@ Each phase ends with tests, `docs/PHASE_N_SUMMARY.md`, README / LEARNING_NOTES /
    - The ingestion load test: thousands of simulated SDKs with retries; we count that every event sent was stored exactly once, including through a rolling restart.
    - Plain INSERT vs `COPY` vs a Redis Stream buffer: throughput, latency, and what can be lost.
    - Partition pruning and rollup speed at 10M+ events.
+   - **Decided when built:**
+     - one image for every role; two single-process API replicas behind nginx, no published API port, `X-Forwarded-For` overwritten; pools 20 / 0 per replica and 10 / 0 for the worker;
+     - `POST /v1/batch` may be retried by nginx after it was sent (`non_idempotent`), every other POST keeps the default; `fail_timeout 3s`;
+     - tracing on in Compose at 1 trace in 10 (-2 % at the ceiling, -7 % for every trace); the trace id is returned and logged only for sampled traces; the live stream and health checks are not traced; cron jobs are each their own trace (no job is queued by a request);
+     - the fuzz runs two passes (write key / owner token) with every `{project_id}` pinned to the fuzz project; Pydantic's lax reads are closed where they were dangerous: days only as `YYYY-MM-DD`, the SDK config's numbers never as bools or strings (but `900.0` is a valid integer), a planned property's `required` only a real boolean;
+     - a 200 keeps meaning "in PostgreSQL": the API's CPU is the ceiling (~10,100 events/s), PostgreSQL has ~9× headroom, a Redis Stream buffer would weaken the guarantee for no gain; plain INSERT stays (COPY through a staging table was slower for 100-event batches);
+     - the people and rollup jobs' reads by `received_at` carry `event_date BETWEEN after − 32 days AND until + 24 h + 1 day` (ingest's TOO_OLD / IN_FUTURE rules), with the days sent as date parameters (a timestamptz → date cast in SQL only prunes at run time); the person timeline keeps no lower date bound (~55 ms of planning at 400 days).
 
 ### Android integration (TrackLite Android, branch `feature/api-binding`)
 

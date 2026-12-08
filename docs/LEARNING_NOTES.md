@@ -327,3 +327,50 @@ The counts reach PostgreSQL 2–3 minutes after each minute ends, later if the w
 
 ### Tell the planner the disk is an SSD
 The week-long health query (50,000 rows of one project) ran as a parallel scan of the whole 2.9 GB `ingest_stats` table: ~670 ms, and growing with every OTHER project's rows. PostgreSQL's default `random_page_cost = 4` models spinning disks and priced the index path just above the full scan. With 1.1, the usual value for SSDs and every cloud database, it takes the primary key: ~55 ms, growing only with this project's rows. The health service sets it with `SET LOCAL` (this transaction only); Phase 8 sets it server-wide. And a trap in measuring it: the first 5 executions of a prepared statement get custom plans (the full scan), the 6th a generic one (the index). A median of 15 runs looked fine and hid the slow first calls a real user gets on a fresh connection.
+
+## Phase 8: Production
+
+### One image, many roles
+The same Docker image runs as `migrate` (then exits), `seed` (by hand), two `api` replicas and the `worker`: only the command differs. Every container gets ONLY the environment variables Compose lists, never `.env` itself (`.dockerignore`), and runs as a non-root user. Android analogy: one APK, several entry points (an Activity, a Service, a WorkManager worker).
+
+### The proxy is the only door, so it decides what "the client's address" is
+Uvicorn trusts `X-Forwarded-For` from anyone (`--forwarded-allow-ips '*'`), which is only safe because the API has no published port AND nginx OVERWRITES the header with the address it saw. Appending (`$proxy_add_x_forwarded_for`) would let a client pick its own address, and a fresh login limit, on every request.
+
+### Retrying a POST is safe exactly when the POST is idempotent
+nginx never resends a POST that reached the backend: it can't know whether the first try did something. `/v1/batch` CAN be resent: every event carries its id, and the server answers DUPLICATE for one it already stored. So that one location says `proxy_next_upstream error timeout non_idempotent`: a replica that dies mid-request (the crash test's `recv() failed`) costs the phone nothing. Never for a payment.
+
+### At-least-once + idempotency = an exactly-once effect, and it can be counted
+The load test remembers the id of every event it created, the SDKs retry until they hear "stored", 2 % of the answers are thrown away on purpose, and the API replicas are restarted, then killed, mid-run. Afterwards every id is looked up: missing 0, extra copies 0, unknown 0, for 62,114 events (1,254 answered DUPLICATE). The proof is the count, not the design.
+
+### A graceful shutdown makes a rolling restart nearly invisible
+`docker restart` sends SIGTERM; Uvicorn stops accepting, finishes what's in flight (10 s at most), exits. nginx's next connect to it is refused, and a refused connect is retried on the other replica by nginx's default rule (the request never reached the API). Result: no SDK saw an error, the slowest batch during the restarts took 112 ms. The `fail_timeout 3s` and the "wait until healthy, then 4 s" between replicas are what keeps nginx from finding NO replica it trusts (RoamReady's finding).
+
+### Find the bottleneck before you fix it
+The first flood topped out at ~3,300 events/s. `docker stats`: the API replicas at ~65 % CPU, PostgreSQL at 31 %. Nothing on the server was full, so the limit was the load generator (one Python process). Two clients: 5,900; four: 10,100, with both replicas at 99 % CPU. That is the real ceiling, and it's the API's Python (validation, JSON, the ORM), not the database.
+
+### A latency spike can be the test's own making
+p95 was 13 s in the first run, while nginx's own request times never passed 0.7 s. The timeline showed why: every simulated SDK flushed at the same instant when the run ended, 2,000 requests through one client's 200 connections. Real phones don't close the app together. The script now reports the run and the final flush apart: steady-state p99 22 ms.
+
+### Measure the write path before buffering it
+The Redis Stream buffer acknowledges ~1.6× faster than INSERT (147k vs 91k events/s in the Linux database), but the API itself tops out near 10k events/s: the database has 9× headroom, and the buffer would speed up a part that isn't slow, while making a 200 mean "in Redis". COPY through a staging table was SLOWER than INSERT for 100-row batches (the temporary table per batch costs more than COPY saves); COPY straight into the table is the fastest and unusable, because one retried event fails the whole batch.
+
+### What a crash loses depends on WHICH crash
+Killing the Redis process lost nothing with the append-only file, even with `appendfsync everysec`: Redis writes every command to the file before it answers, and the operating system keeps the bytes. Only a MACHINE crash (or power loss) loses the last second, which a `kill -9` can't show. Without persistence (many managed caches' default) the same kill lost all 41,060 acknowledged batches. PostgreSQL's `synchronous_commit = off` is the same trade inside the database, and it bought 3 % here: with 8 writers, commits already share each WAL flush (group commit).
+
+### macOS fsync isn't Linux fsync
+On this Mac, Postgres.app (`wal_sync_method = open_datasync`) doesn't make the drive flush its cache, so a COMMIT is nearly free: plain INSERT ran 208k events/s, and turning off synchronous commit changed nothing. In the Compose database (Linux, a real flush) the same test ran 91k. Benchmark durability where it will run.
+
+### Tracing costs what it records
+At the ceiling (4 clients, both replicas at 99 % CPU): 10,163 events/s untraced, 9,963 keeping 1 trace in 10 (-2 %), 9,483 keeping every trace (-7 %). Compose keeps one in ten. The decision is made once at the root and every child follows it (`ParentBased`), so a trace is never half-kept.
+
+### An id that leads nowhere is worse than none
+With sampling, an unsampled request still HAS a trace id (it travels on, so its children follow the "no"), and the first Compose run returned it in `X-Trace-Id` on every response: 9 in 10 led to nothing in Jaeger. The header (and the log field) now appear only for sampled traces.
+
+### What a trace must never hold
+Spans go to another system, read by other people. The write key is in a header the instrumentation doesn't record; the events are in a body it doesn't record; SQL is recorded with `$1` placeholders, not values; the query string (`?userId=`) is dropped. A test sends a batch full of recognisable values and searches every span for them.
+
+### A fuzzer finds the contract's lies
+Schemathesis sent 5,000+ generated requests and found: a person id of 2^63 → 500 (the BIGINT bound existed as a type since Phase 1, Phase 3's routes didn't use it: the same lesson as RoamReady's); `results[i].id` documented as required but left out; `?to=0` accepted as 1970-01-01 and `samplingRate: false` as 0.0 (Pydantic's lax mode: a bool is a number, a number is a timestamp). The fix for the config was not plain `strict=True`, which then refused `900.0`, a valid JSON integer (the fuzzer's next finding): a JSON number of either spelling, never a bool or a string. What's left in the baseline are business rules no schema can say (the last owner, date-range limits, IANA time zones).
+
+### A partition count is a planning cost, and a cast can hide the key
+Ten million events in 38 daily partitions, then 370 more (empty) for 400 days of retention: the queries that filter on `event_date` didn't move; the ones that don't (the jobs' "received since the watermark", a person's timeline) went from 0.5 ms to ~55 ms of PLANNING each, and the jobs ran a third slower. The bound comes from the data's own rules (an event is at most 31 days older and 24 h newer than its arrival). The first try, `CAST(:after AS date) - 32` in SQL, planned in 57 ms all the same: a timestamptz → date cast depends on the session's time zone, so the planner may not use it (only the executor prunes, after planning everything). The same days computed in Python and sent as `date` parameters: 1.5 ms. Android analogy: a `WHERE` that Room can't match to an index because the column is wrapped in a function.

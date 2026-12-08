@@ -16,13 +16,13 @@ as an API the sample apps' Server tab (7B) draws.
 """
 
 import uuid
-from datetime import date
 from typing import Annotated
 
 from fastapi import APIRouter, Query
 
 from app.api.deps import FunnelServiceDep, InsightsServiceDep, RetentionServiceDep
 from app.api.openapi_errors import errors
+from app.schemas.common import IsoDay
 from app.schemas.funnels import FunnelRequest, FunnelResponse, RetentionRequest, RetentionResponse
 from app.schemas.insights import ActiveUsers, CountMode, EventInsights, EventNames, Interval, Overview
 from app.services.insights_service import BREAKDOWN_PATTERN
@@ -30,8 +30,8 @@ from app.services.insights_service import BREAKDOWN_PATTERN
 router = APIRouter(prefix="/projects/{project_id}/insights", tags=["Insights"])
 
 # `from` is a Python keyword, hence the alias.
-FromDay = Annotated[date | None, Query(alias="from", description="First local day (default: depends on the interval).")]
-ToDay = Annotated[date | None, Query(alias="to", description="Last local day, included (default: today).")]
+FromDay = Annotated[IsoDay | None, Query(alias="from", description="First local day (default: depends on the interval).")]
+ToDay = Annotated[IsoDay | None, Query(alias="to", description="Last local day, included (default: today).")]
 
 
 @router.get("/events", response_model=EventInsights)

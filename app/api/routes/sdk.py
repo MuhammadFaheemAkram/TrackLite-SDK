@@ -33,6 +33,7 @@ from app.core.exceptions import RateLimitedError, TooManyEventsError
 from app.core.http_cache import content_etag, if_none_match_matches, not_modified
 from app.core.request_body import LimitedBodyRoute
 from app.core.token_bucket import take_tokens
+from app.core.tracing import add_span_attributes
 from app.core.ingest_policy import get_ingest_policy
 from app.schemas import BatchRequest, BatchResponse, SdkConfigResponse
 
@@ -117,4 +118,16 @@ async def send_batch(batch: BatchRequest, write_key: WriteKeyAuth, service: Inge
         if not decision.allowed:
             raise RateLimitedError("Too many events for this write key. Retry later.", decision.retry_after_seconds)
 
-    return await service.ingest(write_key.project_id, batch, write_key.time_zone)
+    answer = await service.ingest(write_key.project_id, batch, write_key.time_zone)
+    # Phase 8: the batch's numbers on its trace (a no-op when not traced).
+    add_span_attributes(
+        {
+            "tracklite.project_id": str(write_key.project_id),
+            "tracklite.sdk": f"{batch.context.sdk_name}/{batch.context.sdk_version}",
+            "tracklite.batch.events": len(batch.events),
+            "tracklite.batch.accepted": answer.accepted,
+            "tracklite.batch.duplicates": answer.duplicates,
+            "tracklite.batch.rejected": answer.rejected,
+        }
+    )
+    return answer

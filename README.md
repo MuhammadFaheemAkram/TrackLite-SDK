@@ -6,7 +6,17 @@ The backend for the **TrackLite analytics SDK** (Android: `~/AndroidStudioProjec
 - **Port:** 8012.
 - **Plan:** [docs/ROADMAP.md](docs/ROADMAP.md) has 8 backend phases, then the Android and iOS integrations (7A/7B).
 
-**Phase 7 (this version): the SDK control plane and ingestion health.**
+**Phase 8 (this version): production.**
+- **Docker Compose**: PostgreSQL 18, Redis 8, **two API replicas** behind **nginx** (`:8092`), the worker, a one-shot `migrate`, a `seed` on demand and Jaeger; one image, a non-root user, healthchecks, a connection budget;
+- **nginx retries `POST /v1/batch` on the other replica even after sending it** (`non_idempotent`): safe only because every event carries its id and the server answers DUPLICATE;
+- **OpenTelemetry tracing** (off by default; on in Compose, 1 trace in 10): a batch's SQL and Redis calls, each cron job, the batch's counts on its span, `X-Trace-Id` and `trace_id` in the logs for sampled traces; never the write key, the events, SQL values or the query string;
+- **Schemathesis** over every operation (two passes: the write key for `/v1`, the owner's token for `/api/v1`): it found 3 server errors and 5 contract gaps, all fixed with tests; 16 accepted business rules in a baseline;
+- **the ingestion load test**: 2,000 simulated SDKs that retry like the real ones, 2 % of answers thrown away on purpose, a rolling restart and a crash (`kill -9`) of each API replica mid-run, then every event id counted in PostgreSQL: **exactly once**, 62,114 of 62,114, nothing lost or doubled;
+- **INSERT vs COPY vs a Redis Stream buffer**, and what a Redis crash loses with and without persistence;
+- **partition pruning and the jobs at 400 days of partitions**, on 10M events;
+- measured: ~10,100 events/s at the ceiling (two replicas at 99 % CPU, PostgreSQL at 31 %), tracing -2 % at 1 in 10, the rolling restart's slowest batch 112 ms.
+
+**Phase 7: the SDK control plane and ingestion health.**
 - a **remote SDK config** per project: the kill switch, batch size, flush interval, sampling rate, blocked events, session timeout. Every saved change is a new **version** (with who and when); the SDK reads it from `GET /v1/config` with an ETag; the server also **enforces** the kill switch (`SDK_DISABLED`) and blocked events (`EVENT_BLOCKED`) within 30 s, for old app versions too;
 - **sampling per install**: one shared rule (SHA-256 of the lower-cased `anonymousId` against `rate × 2^32`), so a person is in or out with all their events, raising the rate keeps everyone who was in, and Kotlin, Swift and Python agree, checked against shared test vectors;
 - **ingestion health**: accepted / duplicates / rejected by reason, **per SDK version** and per hour, and **data freshness** (how late events arrive, as a histogram: "95 % within 1 h"), from per-minute counters, plus the live "last event received";
@@ -186,7 +196,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/alembic check
 ```
 
-505 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
+536 tests, against a real PostgreSQL test database (`TEST_DATABASE_URL`) and Redis database 11.
 
 **Measure ingestion** (the API running; see the script's docstring for the rate limit):
 
@@ -218,6 +228,46 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 .venv/bin/python -m scripts.measure_health
 ```
 
+**Phase 8: everything in Docker** (Colima on this Mac; ports differ from development, so both can run):
+
+```bash
+colima start --cpu 4 --memory 6
+```
+
+```bash
+docker compose up --build -d
+```
+
+```bash
+docker compose --profile demo run --rm seed
+```
+
+nginx: http://localhost:8092 (the API and Swagger behind it) · Jaeger: http://localhost:16692 · PostgreSQL: `127.0.0.1:5452` (`POSTGRES_PASSWORD` in `.env`). `docker compose down` stops it; the data stays in the volumes.
+
+**Fuzz every operation** (the TEST database, an API on :8013, Redis db 10; ~1 minute):
+
+```bash
+.venv/bin/python -m scripts.fuzz_api
+```
+
+**The ingestion load test** (the Compose stack must be up; see the script's docstring for every option):
+
+```bash
+.venv/bin/python -m scripts.load_ingest --rolling-restart --lose-responses 0.02 --timeline
+```
+
+**INSERT vs COPY vs a Redis Stream** (the TEST database, or `--docker` for a database of its own in the Compose PostgreSQL; `--loss` starts a throwaway Redis container and kills it):
+
+```bash
+.venv/bin/python -m scripts.measure_ingest_paths --docker --loss
+```
+
+**Partitions at 400 days of retention** (after `measure_rollups --keep`):
+
+```bash
+.venv/bin/python -m scripts.measure_partitions
+```
+
 **Measure funnels and retention on 10M events** (after `measure_rollups --keep`, which leaves its data in the test database):
 
 ```bash
@@ -230,7 +280,7 @@ The demo project's id is fixed: `7e1a1c4e-5b0d-4c1e-9a3f-2d6b8c0e4f17`.
 
 ---
 
-## API (Phases 1–7)
+## API (Phases 1–8)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
 
@@ -326,6 +376,7 @@ app/
     live_hub.py              one pub/sub connection per process, a bounded queue per viewer
     ingest_policy.py         each project's plan + PII rules + (Phase 7) SDK config, cached 30 s per process
     http_cache.py            ETag from content, If-None-Match, 304
+    tracing.py               NEW: OpenTelemetry (off by default): spans, sampling, traced cron jobs
     cursors.py               opaque keyset-pagination cursors
     security.py              Argon2 (in a thread), JWTs, refresh-token hashes
     rate_limit.py            login / register limits (a table, fixed windows)
@@ -383,8 +434,16 @@ scripts/measure_derive.py    the people-and-sessions job on a hard mix (test dat
 scripts/measure_rollups.py   raw events vs rollups on 10M events, HyperLogLog's error
 scripts/measure_funnels.py   funnels and retention on the same 10M events
 scripts/measure_retention.py the policy's cost, archiving, DELETE vs DROP, data requests (10M)
-scripts/measure_health.py    NEW: sampling, refused keys, /v1/config, health + alert on ~12M stats rows
-tests/                       505 tests (conftest.py explains the fixtures)
+scripts/measure_health.py    sampling, refused keys, /v1/config, health + alert on ~12M stats rows
+scripts/fuzz_api.py          NEW: Schemathesis over every operation, two passes (write key, owner token)
+scripts/fuzz_baseline.json   NEW: the accepted findings (business rules a schema can't express)
+scripts/load_ingest.py       NEW: thousands of simulated SDKs + a rolling restart / crash, exactly-once count
+scripts/measure_ingest_paths.py  NEW: INSERT vs COPY vs a Redis Stream, and what a Redis crash loses
+scripts/measure_partitions.py    NEW: pruning and the jobs with 400 days of partitions
+Dockerfile, .dockerignore    NEW: one image (API by default; migrate, seed, worker by command)
+docker-compose.yml           NEW: db, redis, jaeger, migrate, seed, api x2, worker, proxy
+deploy/nginx/nginx.conf      NEW: the one door: load balancing, batch retries, the SSE location
+tests/                       536 tests (conftest.py explains the fixtures)
 tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send; (Phase 7) a config
                              answer with future fields, the sampling test vectors
 ```
@@ -621,6 +680,18 @@ later   GET /keys: A active false, lastRefusedAt still moving = old versions sti
 
 ---
 
+## Design Decisions (Phase 8)
+
+- **Two replicas of one process each, not one container with `--workers 2`.** A deploy restarts them one at a time; nginx balances them.
+- **nginx is the only door.** No published API port; nginx overwrites `X-Forwarded-For`, so Uvicorn may trust it and the login limits see real addresses.
+- **The batch endpoint may be retried by the proxy, even after it was sent** (`non_idempotent`), because ingestion is idempotent by event id. Every other POST keeps nginx's safe default.
+- **A 200 still means "in PostgreSQL".** The Redis Stream buffer acknowledges faster, but the API's CPU is the limit (~10,100 events/s) while PostgreSQL has ~9× headroom; buffering would make a 200 weaker and nothing faster for the phones.
+- **Plain INSERT, not COPY,** for 100-event batches: COPY needs a staging table to skip duplicates, and that cost more than it saved. COPY straight into the table can't take a retried event.
+- **Tracing on in Compose, 1 in 10.** -2 % at the ceiling, against -7 % for every trace. `X-Trace-Id` only when the trace was kept.
+- **Strict where a lax read is dangerous.** The SDK config takes JSON numbers in either spelling (`900` and `900.0`), never a bool or a string; days are `YYYY-MM-DD`, never a number of seconds.
+- **The fuzz baseline is reviewed, not generated.** Each entry is a business rule, listed in `docs/PHASE_8_SUMMARY.md`; anything new fails the run.
+- **The jobs' reads carry an `event_date` bound taken from ingest's own rules** (31 days back, 24 h ahead, one spare day each side), sent as date parameters so the planner prunes. Without it, 400 days of partitions cost ~55 ms of planning per query and made the jobs ~33 % slower. The person timeline keeps no lower bound (~55 ms at maximum retention, on one screen).
+
 ## Design Decisions (Phase 7)
 
 - **Versions are rows, not updates.** Each saved config is version N + 1 (taken under the project's lock); the history is free, and "no change" makes no version, so no ETag changes and no phone downloads anything.
@@ -780,3 +851,11 @@ later   GET /keys: A active false, lastRefusedAt still moving = old versions sti
 33. Rotate a key of a test project with `"expiresInHours": 1`. Which answers does `GET /keys` show for both keys now, and after an hour? Where does the server make sure the old key stops at the expiry and not up to a minute later?
 34. In `ingest_service.py`, why is lateness measured from `event.ts` and not `event.client_ts`? Which test fails if you change it?
 35. Read `volume_alerts.py`: what would happen without the "still pending in Redis" check if the worker was down from 11:50 to 12:04?
+
+**Phase 8:**
+
+36. Start the Compose stack, send a few batches through `localhost:8092`, and find one in Jaeger with its `X-Trace-Id`. Which span is the longest? Now send 20 more: why do only about 2 of them get an `X-Trace-Id`?
+37. Remove `non_idempotent` from `deploy/nginx/nginx.conf`, reload nginx (`docker compose exec proxy nginx -s reload`) and run `load_ingest --mode flood --installs 300 --batch-size 50 --duration 40 --crash`. What does the SDK see now when a replica dies mid-request, and is the count still exactly once? Why?
+38. Run `load_ingest --duration 30` without `--timeline`, then with it. Where would you look first if p99 jumped to 10 s: the script, nginx's `rt=` or the API's log?
+39. In `measure_ingest_paths.py`, change the batch size to 1,000 (`--batch-size 1000`). Does COPY overtake INSERT now? Why does the answer depend on the batch size?
+40. Send `PUT /sdk-config` with `"samplingRate": false` to a Phase 7 build and to this one. What would every phone have done with the Phase 7 answer?

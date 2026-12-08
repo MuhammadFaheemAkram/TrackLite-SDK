@@ -13,7 +13,7 @@ from app.domain.events import EVENT_NAME, MAX_PROPERTY_KEY_LENGTH, is_clean_text
 from app.domain.pii import MAX_RULES, PiiAction, is_valid_pattern
 from app.domain.tracking_plan import PropertyType, ViolationKind
 from app.models.enums import DataRequestKind, DataRequestStatus, TrackingPlanMode
-from app.schemas.common import CamelModel, UtcDateTime
+from app.schemas.common import CamelModel, EventNameText, UtcDateTime
 
 MIN_RETENTION_DAYS = 35  # the 31 days ingest accepts, plus a margin: never delete a day that can still grow
 MAX_RETENTION_DAYS = 400
@@ -30,11 +30,12 @@ Identifier = Annotated[str, StringConstraints(min_length=1, max_length=200)]
 
 class PlannedPropertySpec(CamelModel):
     type: PropertyType = Field(description='"string", "number" or "boolean". A number may arrive as text ("12.5").')
-    required: bool = Field(default=False, description="Missing or null counts as MISSING_PROPERTY.")
+    # Strict (Phase 8): 0 or "yes" is a client bug, not False / True.
+    required: bool = Field(default=False, strict=True, description="Missing or null counts as MISSING_PROPERTY.")
 
 
 class PlannedEventSpec(CamelModel):
-    name: str = Field(examples=["purchase"])
+    name: EventNameText = Field(examples=["purchase"])
     description: Annotated[str, StringConstraints(max_length=500)] | None = None
     properties: dict[str, PlannedPropertySpec] = Field(
         default_factory=dict,

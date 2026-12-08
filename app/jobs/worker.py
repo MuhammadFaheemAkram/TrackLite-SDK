@@ -42,6 +42,7 @@ from app.core.config import settings
 from app.core.database import SessionLocal, engine
 from app.core.logging import setup_logging
 from app.core.redis_client import close_redis
+from app.core.tracing import setup_tracing, shutdown_tracing, traced_job
 from app.jobs.maintenance_jobs import (
     apply_retention,
     build_rollups,
@@ -69,35 +70,40 @@ async def startup(ctx: dict) -> None:
     # lines would ALSO reach ours (the root logger) and be printed twice.
     logging.getLogger("arq").propagate = False
     ctx["sessions"] = SessionLocal
+    # Phase 8: each job run is one trace (its SQL and Redis calls inside),
+    # when OTEL_ENABLED. The functions below are wrapped in traced_job.
+    setup_tracing("tracklite-worker", [engine.sync_engine])
 
 
 async def shutdown(ctx: dict) -> None:
     await close_redis()
     await engine.dispose()
+    shutdown_tracing()
 
 
 class WorkerSettings:
     """What `arq app.jobs.worker.WorkerSettings` reads."""
 
     functions: list = []
+    # Phase 8: traced_job keeps each function's name (arq finds jobs by it).
     cron_jobs = [
-        cron(ensure_event_partitions, hour=0, minute=5, run_at_startup=True),
+        cron(traced_job(ensure_event_partitions), hour=0, minute=5, run_at_startup=True),
         # No minute given = every minute; at :10 seconds, past the minute's turn.
-        cron(flush_ingest_stats, second=10),
+        cron(traced_job(flush_ingest_stats), second=10),
         # A slow run that is still going when the next minute's run starts
         # (a big backlog): the advisory lock makes the second one skip.
-        cron(derive_people_and_sessions, second=40),
-        cron(build_rollups, second=50),
-        cron(flush_plan_violations, second=15),
+        cron(traced_job(derive_people_and_sessions), second=40),
+        cron(traced_job(build_rollups), second=50),
+        cron(traced_job(flush_plan_violations), second=15),
         # An export or a DELETE that rewrites archives can take minutes.
-        cron(run_data_requests, second=25, timeout=15 * 60),
+        cron(traced_job(run_data_requests), second=25, timeout=15 * 60),
         # The first run archives every closed day there is: allow it an hour.
         # (Each finished day is kept: a run that is cut off resumes there.)
-        cron(apply_retention, minute=20, second=0, timeout=60 * 60),
+        cron(traced_job(apply_retention), minute=20, second=0, timeout=60 * 60),
         # Phase 7. At :05, when the last hour's final minutes are in PostgreSQL
         # (copied 2-3 minutes after each minute ends).
-        cron(check_volume_alerts, minute=5, second=30),
-        cron(prune_ingest_stats, hour=0, minute=35, second=0, timeout=10 * 60),
+        cron(traced_job(check_volume_alerts), minute=5, second=30),
+        cron(traced_job(prune_ingest_stats), hour=0, minute=35, second=0, timeout=10 * 60),
     ]
     on_startup = startup
     on_shutdown = shutdown

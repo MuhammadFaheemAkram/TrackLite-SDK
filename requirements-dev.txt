@@ -4,3 +4,8 @@ pytest-asyncio==1.5.0
 pyflakes==4.1.0
 # Phase 5: property-based tests (random event streams against a plain Python reference).
 hypothesis==6.170.28
+
+# Phase 8: FUZZES every endpoint from the OpenAPI schema (scripts/fuzz_api.py):
+# hundreds of generated requests per operation, every answer checked against
+# the schema. Finds the 500s and contract gaps nobody wrote a test for.
+schemathesis==4.34.4

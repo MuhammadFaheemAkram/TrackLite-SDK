@@ -67,6 +67,7 @@ from app.core.config import settings
 from app.models import Event, Project, RollupDailyEventPeople, RollupDailyPeople, RollupHourly, RollupRebuild, Watermark
 from app.services.derive_service import BEGINNING
 from app.services.derive_service import WATERMARK_NAME as PEOPLE_WATERMARK
+from app.services.partitions import event_days_received_between
 
 logger = logging.getLogger(__name__)
 
@@ -121,8 +122,13 @@ SELECT (SELECT count(*) FROM new) AS events,
        (SELECT count(*) FROM hourly) AS hourly_rows
 """
 
-# A window of arrival time (every project).
-WINDOW = "e.received_at > :after AND e.received_at <= :until"
+# A window of arrival time (every project). The event_date bound only lets
+# PostgreSQL skip the partitions that can't hold such events (Phase 8:
+# partitions.event_days_received_between).
+WINDOW = (
+    "e.received_at > :after AND e.received_at <= :until"
+    " AND e.event_date BETWEEN :first_event_date AND :last_event_date"
+)
 # A rebuild: every event of one project that the rollups had already counted.
 ONE_PROJECT = "e.project_id = :project_id AND e.received_at <= :until"
 # ...when Phase 6's retention has deleted its oldest days: only the local
@@ -243,13 +249,24 @@ async def _one_step(db: AsyncSession, report: RollupReport) -> bool:
         return True
 
     window_end = min(upper, position + timedelta(minutes=settings.rollup_window_minutes))
-    counted = (await db.execute(text(ROLLUP_SQL.format(events=WINDOW)), {"after": position, "until": window_end})).one()
+    first_event_date, last_event_date = event_days_received_between(position, window_end)
+    counted = (
+        await db.execute(
+            text(ROLLUP_SQL.format(events=WINDOW)),
+            {"after": position, "until": window_end, "first_event_date": first_event_date, "last_event_date": last_event_date},
+        )
+    ).one()
 
     new_position = window_end
     if counted.events == 0 and window_end < upper:
         # An empty window inside a backlog: jump to just before the next event.
+        first_event_date, last_event_date = event_days_received_between(window_end, upper)
         next_at = await db.scalar(
-            select(func.min(Event.received_at)).where(Event.received_at > window_end, Event.received_at <= upper)
+            select(func.min(Event.received_at)).where(
+                Event.received_at > window_end,
+                Event.received_at <= upper,
+                Event.event_date.between(first_event_date, last_event_date),
+            )
         )
         new_position = upper if next_at is None else next_at - timedelta(microseconds=1)
 

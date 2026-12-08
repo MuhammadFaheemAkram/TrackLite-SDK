@@ -18,7 +18,7 @@ from pydantic import AfterValidator, ConfigDict, Field
 
 from app.domain.events import EVENT_NAME
 from app.domain.sdk_config import SdkSettings
-from app.schemas.common import CamelModel, UtcDateTime
+from app.schemas.common import CamelModel, EventNameText, JsonInt, UtcDateTime
 
 MAX_BLOCKED_EVENTS = 100
 MAX_CONFIG_HISTORY = 50
@@ -73,14 +73,19 @@ class SdkConfigUpdate(CamelModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    enabled: bool
-    batch_size: int = Field(ge=1, le=100)
+    # STRICT types (Phase 8): this config reaches every phone, so `false` is
+    # not a sampling rate and "100" is not a batch size. Pydantic's lax mode
+    # would read false as 0.0 (sampling everyone OUT) and true as 1: found by
+    # Schemathesis ("schema-violating request accepted"). A JSON number like
+    # 1 is still a valid float, and 900.0 a valid whole number (JsonInt).
+    enabled: bool = Field(strict=True)
+    batch_size: JsonInt = Field(ge=1, le=100)
     # Up to a day. Android's periodic work runs at most every 15 minutes:
     # a smaller value only applies while the app is open.
-    flush_interval_seconds: int = Field(ge=60, le=86_400)
-    sampling_rate: float = Field(ge=0, le=1)
-    blocked_events: Annotated[list[str], AfterValidator(_event_names)] = Field(max_length=MAX_BLOCKED_EVENTS)
-    session_timeout_seconds: int = Field(ge=60, le=86_400)
+    flush_interval_seconds: JsonInt = Field(ge=60, le=86_400)
+    sampling_rate: float = Field(ge=0, le=1, strict=True)
+    blocked_events: Annotated[list[EventNameText], AfterValidator(_event_names)] = Field(max_length=MAX_BLOCKED_EVENTS)
+    session_timeout_seconds: JsonInt = Field(ge=60, le=86_400)
 
     def to_settings(self) -> SdkSettings:
         return SdkSettings(

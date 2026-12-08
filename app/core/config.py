@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     """Each attribute is read from the env variable with the same (upper-case) name."""
 
     app_name: str = "TrackLite API"
-    app_version: str = "0.7.0"  # 0.<phase>.0: shown in /docs
+    app_version: str = "0.8.0"  # 0.<phase>.0: shown in /docs
 
     # Log every SQL statement. Turn on while learning to SEE what the ORM sends.
     sql_echo: bool = False
@@ -197,6 +197,19 @@ class Settings(BaseSettings):
     # days; the health screen shows at most 7), the alerts a little longer.
     ingest_stats_keep_days: int = Field(default=35, ge=8)
     volume_alerts_keep_days: int = Field(default=90, ge=1)
+
+    # --- Tracing (Phase 8, app/core/tracing.py) ------------------------------
+    # Off by default: no exporter, no instrumentation, nothing to pay. Docker
+    # Compose turns it on and sends the spans to Jaeger.
+    otel_enabled: bool = False
+    otel_exporter_endpoint: str = "http://localhost:4318"
+    otel_sample_ratio: float = Field(default=1.0, ge=0, le=1)  # 0.1 = keep one trace in ten
+
+    # --- Docker Compose (Phase 8) ----------------------------------------------
+    # The Compose database's password (docker-compose.yml reads it from .env).
+    # Declared so .env may hold it: the app itself connects with DATABASE_URL.
+    # The load test reads it to count the stored events (scripts/load_ingest.py).
+    postgres_password: str | None = None
 
     @model_validator(mode="after")
     def lag_covers_ingest(self) -> "Settings":
