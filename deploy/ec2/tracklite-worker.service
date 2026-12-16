@@ -1,0 +1,55 @@
+# ---------------------------------------------------------------------------
+# systemd unit: TrackLite background jobs (arq): partitions, people and sessions, rollups, retention, data requests, alerts
+# Installed to /etc/systemd/system/ by deploy/ec2/setup_server.sh.
+#
+# The arq worker: the same code and settings as the API, its own process.
+# Only crons: it creates the daily partitions of `events` (at start-up too),
+# turns events into people, sessions and rollups every minute, archives old
+# days to var/archives, writes data-request exports to var/exports (the API
+# serves both) and checks the volume alerts. SIGTERM: no new jobs, running
+# ones get WORKER_SHUTDOWN_WAIT_SECONDS (30) to finish, so systemd waits
+# 40 s before it kills anything (docker-compose.yml's stop_grace_period).
+# Every job resumes where it stopped.
+#
+#   sudo systemctl status tracklite-worker      is it running?
+#   sudo systemctl restart tracklite-worker     restart (deploy.sh does this)
+#   sudo journalctl -u tracklite-worker -f      follow the logs
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=TrackLite background jobs (arq): partitions, people and sessions, rollups, retention, data requests, alerts
+# Start only once the network is up (the API connects to Neon) and Redis.
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
+
+[Service]
+# Least privilege: a dedicated user with no login and no sudo, never root.
+User=tracklite
+Group=tracklite
+WorkingDirectory=/opt/tracklite/tracklite-api
+
+# SECRETS and app settings live outside the code, in a file only root and
+# the tracklite group can read. See tracklite.env.example.
+EnvironmentFile=/etc/tracklite/tracklite.env
+
+# PATH: so the commands come from the project's virtual environment.
+Environment=PATH=/opt/tracklite/tracklite-api/.venv/bin:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/opt/tracklite/tracklite-api/.venv/bin/arq app.jobs.worker.WorkerSettings
+
+# Crashed? Start again after 3 s. (A clean `systemctl stop` is not a crash.)
+Restart=always
+RestartSec=3
+TimeoutStopSec=40
+
+# Hardening: even if someone found a bug that lets them run code inside the
+# app, they couldn't gain privileges, write to the system or read /home.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# The only folders it may write to (created by setup_server.sh).
+ReadWritePaths=/opt/tracklite/tracklite-api/var/archives /opt/tracklite/tracklite-api/var/exports
+
+[Install]
+WantedBy=multi-user.target

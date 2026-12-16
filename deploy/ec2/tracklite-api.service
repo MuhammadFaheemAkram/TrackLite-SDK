@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------------
+# systemd unit: TrackLite API (FastAPI)
+# Installed to /etc/systemd/system/ by deploy/ec2/setup_server.sh.
+#
+# One Uvicorn process (Docker ran 2 replicas behind its own nginx; a small
+# instance shared by several APIs doesn't have the memory).
+#   --root-path /tracklite         Nginx serves us at https://<domain>/tracklite/
+#   --proxy-headers                trust X-Forwarded-For from Nginx (127.0.0.1),
+#                                  so rate limits count the real client IP
+#   --timeout-graceful-shutdown 10 finish requests in flight on a restart
+#   --timeout-keep-alive 75        same as the Docker image
+#
+#   sudo systemctl status tracklite-api      is it running?
+#   sudo systemctl restart tracklite-api     restart (deploy.sh does this)
+#   sudo journalctl -u tracklite-api -f      follow the logs
+# ---------------------------------------------------------------------------
+
+[Unit]
+Description=TrackLite API (FastAPI)
+# Start only once the network is up (the API connects to Neon) and Redis.
+After=network-online.target redis-server.service
+Wants=network-online.target redis-server.service
+
+[Service]
+# Least privilege: a dedicated user with no login and no sudo, never root.
+User=tracklite
+Group=tracklite
+WorkingDirectory=/opt/tracklite/tracklite-api
+
+# SECRETS and app settings live outside the code, in a file only root and
+# the tracklite group can read. See tracklite.env.example.
+EnvironmentFile=/etc/tracklite/tracklite.env
+
+# PATH: so the commands come from the project's virtual environment.
+Environment=PATH=/opt/tracklite/tracklite-api/.venv/bin:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/opt/tracklite/tracklite-api/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8012 --root-path /tracklite --proxy-headers --timeout-graceful-shutdown 10 --timeout-keep-alive 75
+
+# Crashed? Start again after 3 s. (A clean `systemctl stop` is not a crash.)
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Hardening: even if someone found a bug that lets them run code inside the
+# app, they couldn't gain privileges, write to the system or read /home.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# The only folders it may write to (created by setup_server.sh).
+ReadWritePaths=/opt/tracklite/tracklite-api/var/archives /opt/tracklite/tracklite-api/var/exports
+
+[Install]
+WantedBy=multi-user.target

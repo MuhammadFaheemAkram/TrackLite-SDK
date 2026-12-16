@@ -280,6 +280,18 @@ nginx: http://localhost:8092 (the API and Swagger behind it) · Jaeger: http://l
 
 ---
 
+## Deployment (AWS EC2)
+
+Runs on the same EC2 instance as SpendWise and the other APIs: one Nginx site with HTTPS, one path per API. This API lives at **`https://<domain>/tracklite/`**, as the `tracklite-api` systemd service on `127.0.0.1:8012`, with the arq worker as `tracklite-worker`, the server's own Redis and a Neon database on **PostgreSQL 17 or newer** (`transaction_timeout`). One-time setup is `deploy/ec2/setup_server.sh`; after that every deploy (migrations included) is one command from your Mac:
+
+```bash
+ssh spendwise-ec2 'sudo bash /opt/tracklite/tracklite-api/deploy/ec2/deploy.sh'
+```
+
+The SDKs' base URL is then `https://<domain>/tracklite/`. Steps, the Neon URL change for asyncpg, your first project and write key, and the live view behind Nginx: **[docs/DEPLOY_EC2.md](docs/DEPLOY_EC2.md)**.
+
+---
+
 ## API (Phases 1–8)
 
 **Operations** (no auth): `GET /health` · `GET /ready`
@@ -443,6 +455,8 @@ scripts/measure_partitions.py    NEW: pruning and the jobs with 400 days of part
 Dockerfile, .dockerignore    NEW: one image (API by default; migrate, seed, worker by command)
 docker-compose.yml           NEW: db, redis, jaeger, migrate, seed, api x2, worker, proxy
 deploy/nginx/nginx.conf      NEW: the one door: load balancing, batch retries, the SSE location
+deploy/ec2/                   AWS EC2: setup_server.sh, deploy.sh, run.sh, systemd units (API + worker),
+                             Nginx files, secrets template
 tests/                       536 tests (conftest.py explains the fixtures)
 tests/fixtures/contract/     the exact batches the Android and iOS SDKs will send; (Phase 7) a config
                              answer with future fields, the sampling test vectors
